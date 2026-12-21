@@ -23,6 +23,8 @@ import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import io.github.papilion.musedive.core.AppPolicy;
+import io.github.papilion.musedive.core.AppPolicyStore;
 import io.github.papilion.musedive.core.AppState;
 
 import java.io.ByteArrayOutputStream;
@@ -566,6 +568,14 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
         }
         if (chosen == null) {
             return new OpenResult(false, true, null, null, "no launcher app is called that");
+        }
+        // The one place an app name becomes a package, so the one place an open is
+        // judged: phone.open and a plan's OPEN both come through here, and a blocked
+        // target is refused before anything is launched.
+        String refused = AppPolicyStore.refusalCode(this, "phone.open", chosen.packageName);
+        if (refused != null) {
+            return new OpenResult(false, false, chosen.label, chosen.packageName,
+                    AppPolicy.refusalMessage(refused));
         }
         Intent launch = getPackageManager().getLaunchIntentForPackage(chosen.packageName);
         if (launch == null) {

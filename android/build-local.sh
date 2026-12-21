@@ -121,7 +121,7 @@ sed 's|<manifest |<manifest package="io.github.papilion.musedive" |' \
 "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" \
   --manifest build/AndroidManifest.xml \
   --min-sdk-version 30 --target-sdk-version 34 \
-  --version-code 1 --version-name 0.1.0 \
+  --version-code 2 --version-name 0.1.1 \
   build/res/*.flat
 (cd build/dex && zip -q ../unsigned.apk classes.dex)
 

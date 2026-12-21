@@ -4,6 +4,8 @@ import android.content.Context;
 import android.os.Build;
 import android.util.Base64;
 
+import io.github.papilion.musedive.core.AppPolicy;
+import io.github.papilion.musedive.core.AppPolicyStore;
 import io.github.papilion.musedive.core.AppState;
 import io.github.papilion.musedive.core.CommandHandler;
 import io.github.papilion.musedive.core.Json;
@@ -33,7 +35,12 @@ import java.util.function.Supplier;
  * (image pixels per display pixel), with image_width / image_height beside width / height.
  *
  * <p>Nothing runs unless the user armed the app, device.health excepted; the bridge
- * refuses earlier, and this refuses again so no other caller can skip it. Commands are
+ * refuses earlier, and this refuses again so no other caller can skip it. The user's
+ * app operation policy ({@link AppPolicy}) is checked here too, on the foreground
+ * package before a command reads or touches the screen, on the target package for
+ * phone.open (in the accessibility service, where the name is resolved), and per
+ * step inside a plan. A screen that turns out to be a blocked app's is never handed
+ * back, even when the action that landed there was allowed. Commands are
  * serialised here too. Blocking: call off the UI thread.
  */
 public final class PhoneController implements CommandHandler {
@@ -64,6 +71,19 @@ public final class PhoneController implements CommandHandler {
             if (service == null) {
                 return fail("the MuseDive accessibility service is not enabled. The user has to turn it on "
                         + "in Android Settings > Accessibility > MuseDive.");
+            }
+            // App operation policy, on what is in front right now. phone.home is the
+            // escape, phone.open is judged by the app it would open, and phone.run is
+            // judged step by step - a plan that starts with HOME must work from inside
+            // a blocked app, and one that taps there must not.
+            switch (command == null ? "" : command) {
+                case "camera.capture": case "phone.screen": case "phone.tap":
+                case "phone.type": case "phone.key": case "phone.swipe": case "phone.back":
+                    String refused = AppPolicyStore.refusalCode(
+                            context, command, service.foregroundPackage());
+                    if (refused != null) return fail(AppPolicy.refusalMessage(refused));
+                    break;
+                default: break;
             }
             try {
                 switch (command == null ? "" : command) {
@@ -117,6 +137,11 @@ public final class PhoneController implements CommandHandler {
         MuseDiveAccessibilityService.Shot shot = service.screenshot(
                 Json.integer(p, "max_dimension", MAX_IMAGE_DIMENSION), Json.num(p, "quality", 0.65));
         if (shot.jpeg == null) return fail(shot.error);
+        // The app in front can change while the shot is taken; a blocked app's
+        // picture is discarded, not returned.
+        String refused = AppPolicyStore.refusalCode(
+                context, "camera.capture", service.foregroundPackage());
+        if (refused != null) return fail(AppPolicy.refusalMessage(refused));
         Map<String, Object> payload = Json.obj(
                 "format", "jpeg-base64",
                 "data_base64", Base64.encodeToString(shot.jpeg, Base64.NO_WRAP));
@@ -130,6 +155,8 @@ public final class PhoneController implements CommandHandler {
         MuseDiveAccessibilityService.Settled rested = service.settle(null, 1500, true);
         ScreenLogic.Snapshot screen = rested.screen;
         if (screen == null) return fail("there is no window to read right now; try again");
+        String refused = AppPolicyStore.refusalCode(context, "phone.screen", screen.packageName);
+        if (refused != null) return fail(AppPolicy.refusalMessage(refused));
         Map<String, Object> payload = Json.obj(
                 "width", screen.width,
                 "height", screen.height,
@@ -195,6 +222,17 @@ public final class PhoneController implements CommandHandler {
         return out;
     }
 
+    /** The policy code for a screen that must not be handed back, or null. */
+    private String blockedScreen(ScreenLogic.Snapshot screen) {
+        return screen == null ? null
+                : AppPolicyStore.refusalCode(context, "phone.screen", screen.packageName);
+    }
+
+    /** Texts for a result, empty when the screen is a blocked app's. */
+    private List<Object> visibleTexts(ScreenLogic.Snapshot screen) {
+        return blockedScreen(screen) == null ? formatTexts(screen) : new ArrayList<>();
+    }
+
     /**
      * What an action answers: the screen once it has come to rest, whether it rested, and
      * whether it changed. A quiet screen alone does not prove success, and a screen still
@@ -218,7 +256,17 @@ public final class PhoneController implements CommandHandler {
             settled = rested.settled;
         }
         Map<String, Object> payload = fields == null ? Json.obj() : fields;
-        payload.put("texts", formatTexts(screen));
+        // An allowed action can still land in a blocked app (a tap on its icon, a
+        // redirect). The action may have happened; its screen does not come back.
+        String refused = blockedScreen(screen);
+        payload.put("texts", refused == null ? formatTexts(screen) : new ArrayList<>());
+        if (refused != null) {
+            payload.put(AppPolicy.BLOCKED_CODE, screen.packageName);
+            if (error == null) {
+                error = AppPolicy.refusalMessage(refused)
+                        + " The action itself may already have happened.";
+            }
+        }
         payload.put("settled", settled);
         if (screen != null) {
             payload.put("foreground_package", screen.packageName);
@@ -311,7 +359,7 @@ public final class PhoneController implements CommandHandler {
         if (!result.ok) {
             payload.put("stage", result.stage);
             if (enter) payload.put("enter_sent", false);
-            payload.put("texts", formatTexts(service.snapshot()));
+            payload.put("texts", visibleTexts(service.snapshot()));
             return Json.obj("ok", false, "error", result.error
                     + ". Check the field before retrying.", "payload", payload);
         }
@@ -326,14 +374,14 @@ public final class PhoneController implements CommandHandler {
                 payload.put("enter_sent", failure == null);
                 if (failure != null) {
                     payload.put("stage", "enter");
-                    payload.put("texts", formatTexts(service.settle(null, 1200, true).screen));
+                    payload.put("texts", visibleTexts(service.settle(null, 1200, true).screen));
                     return Json.obj("ok", false, "error", "text inserted but Enter failed: " + failure
                             + ". Do not type the text again.", "payload", payload);
                 }
             }
         }
         MuseDiveAccessibilityService.Settled rested = service.settle(null, 1500, true);
-        payload.put("texts", formatTexts(rested.screen));
+        payload.put("texts", visibleTexts(rested.screen));
         payload.put("settled", rested.settled);
         return Json.obj("ok", true, "payload", payload);
     }
@@ -382,7 +430,7 @@ public final class PhoneController implements CommandHandler {
     }
 
     private Map<String, Object> home(MuseDiveAccessibilityService service) {
-        ScreenLogic.Snapshot before = service.snapshot();
+        ScreenLogic.Snapshot before = readableSnapshot(service);
         Map<String, Object> report = new PlanExecutor(context)
                 .run(new PilotPlan(Collections.singletonList(PilotPlan.Step.of(PilotPlan.Verb.HOME))), 20_000);
         return actionResult(service, before, null, "verified".equals(report.get("outcome")),
@@ -408,10 +456,14 @@ public final class PhoneController implements CommandHandler {
     private Map<String, Object> open(MuseDiveAccessibilityService service, Map<String, Object> p) {
         String name = Json.str(p, "name", "").trim();
         if (name.isEmpty()) return fail("phone.open requires app name");
-        ScreenLogic.Snapshot before = service.snapshot();
+        ScreenLogic.Snapshot before = readableSnapshot(service);
         MuseDiveAccessibilityService.OpenResult opened =
                 service.openApp(Collections.singletonList(name));
         if (!opened.ok) {
+            // A policy refusal keeps its code at the front, where an agent reads it.
+            if (opened.error != null && opened.error.startsWith(AppPolicy.BLOCKED_CODE + ":")) {
+                return fail(opened.error);
+            }
             String error = "could not open " + name + ": " + opened.error;
             if (opened.notFound) {
                 error += ". Use the name shown under the app's icon on this phone; the phone's own apps "
@@ -450,6 +502,12 @@ public final class PhoneController implements CommandHandler {
                 "total", report.get("total"));
         return actionResult(service, null, null, "verified".equals(report.get("outcome")),
                 fields, PlanExecutor.failureText(report));
+    }
+
+    /** A before-snapshot only when the screen in front may be read at all. */
+    private ScreenLogic.Snapshot readableSnapshot(MuseDiveAccessibilityService service) {
+        return AppPolicyStore.refusalCode(context, "phone.screen", service.foregroundPackage())
+                == null ? service.snapshot() : null;
     }
 
     private static Map<String, Object> fail(String message) {

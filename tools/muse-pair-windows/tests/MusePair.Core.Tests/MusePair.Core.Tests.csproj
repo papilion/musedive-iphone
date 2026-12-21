@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>MusePair.Core.Tests</AssemblyName>
+    <RootNamespace>MusePair.Core.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <!-- Plain console runner, no NuGet packages: dotnet run, exit 1 on any failure. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MusePair.Core\MusePair.Core.csproj" />
+  </ItemGroup>
+
+</Project>

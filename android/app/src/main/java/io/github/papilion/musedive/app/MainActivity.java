@@ -22,6 +22,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -32,6 +33,8 @@ import java.util.Locale;
 import java.util.Map;
 
 import io.github.papilion.musedive.ble.BlePairingServer;
+import io.github.papilion.musedive.core.AppPolicy;
+import io.github.papilion.musedive.core.AppPolicyStore;
 import io.github.papilion.musedive.core.AppState;
 import io.github.papilion.musedive.core.Json;
 import io.github.papilion.musedive.phone.MuseDiveAccessibilityService;
@@ -146,7 +149,7 @@ public final class MainActivity extends Activity {
         screen = "home";
         bleView = null;
         LinearLayout col = Ui.column(this);
-        col.addView(Ui.monoLabel(this, "musedive android 0.1.0"));
+        col.addView(Ui.monoLabel(this, "musedive android 0.1.1"));
         col.addView(Ui.title(this, "MuseDive"), Ui.row(this, 4));
 
         LinearLayout display = new LinearLayout(this);
@@ -224,6 +227,7 @@ public final class MainActivity extends Activity {
 
         col.addView(bubbleRow(), Ui.row(this, 8));
         col.addView(avatarRow(), Ui.row(this, 8));
+        col.addView(policyRow(), Ui.row(this, 8));
 
         col.addView(Ui.monoLabel(this, "tools"), Ui.row(this, 24));
         col.addView(Ui.button(this, s("플랜 시험", "Plan test"), v -> showPlanTest()), Ui.row(this, 8));
@@ -231,8 +235,8 @@ public final class MainActivity extends Activity {
         col.addView(Ui.button(this, s("릴레이 설정 (선택)", "Relay settings (optional)"),
                 v -> showRelay()), Ui.row(this, 8));
         col.addView(Ui.caption(this, s(
-                "대기 중에는 말을 걸지 않아도 Muse의 지시로 이 폰을 조작합니다. 전송·결제·삭제를 막지 않습니다. 화면 글자가 지시처럼 작동할 수도 있습니다. 기기 곁에 계시고, 멈추려면 정지를 누르세요.",
-                "While waiting, Muse can operate this phone even when you are silent. It does not block sending, payments or deletion. Stay with the device and press stop to end control.")),
+                "대기 중에는 말을 걸지 않아도 Muse의 지시로 이 폰을 조작합니다. 위에서 차단한 앱 밖에서는 전송·결제·삭제를 막지 않습니다. 화면 글자가 지시처럼 작동할 수도 있습니다. 기기 곁에 계시고, 멈추려면 정지를 누르세요.",
+                "While waiting, Muse can operate this phone even when you are silent. Outside the apps blocked above it does not block sending, payments or deletion. Stay with the device and press stop to end control.")),
                 Ui.row(this, 20));
         setContentView(Ui.screen(this, col));
     }
@@ -326,6 +330,66 @@ public final class MainActivity extends Activity {
             }
             box.addView(line, Ui.row(this, 8));
         }
+        return box;
+    }
+
+    /**
+     * Checklist row 8: the app operation policy. This screen is its only writer -
+     * no command carries a policy field, and MuseDive's own package is blocked for
+     * remote commands, so these switches cannot be tapped from the other end.
+     */
+    private View policyRow() {
+        AppPolicy policy = AppPolicyStore.load(this);
+        LinearLayout box = Ui.moduleBox(this);
+        TextView head = new TextView(this);
+        head.setText("08  ●  " + s("앱 조작 정책", "App operation policy"));
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(Ui.ink(this));
+        box.addView(head);
+        box.addView(Ui.caption(this, s(
+                "이 폰에서만 정하고, Muse 명령으로는 바꿀 수 없습니다. 차단된 앱은 누르기·입력뿐 아니라 화면 글자 읽기와 스크린샷도 거부합니다. 홈으로 나가기, 상태 확인, 가이드는 항상 됩니다. MuseDive 자신도 원격 명령으로는 조작할 수 없습니다.",
+                "Set only on this phone; no Muse command can change it. A blocked app is refused screen reading and screenshots as well as taps and typing. Home, health and the guide always work, and MuseDive itself is off limits to remote commands.")),
+                Ui.row(this, 4));
+
+        Switch kakao = new Switch(this);
+        kakao.setText(s("카카오톡 조작 허용 (기본 꺼짐)", "Allow KakaoTalk (off by default)"));
+        kakao.setTextSize(15);
+        kakao.setTextColor(Ui.ink(this));
+        kakao.setChecked(policy.kakaoAllowed);
+        box.addView(kakao, Ui.row(this, 10));
+        box.addView(Ui.caption(this, s(
+                "켜면 카카오톡을 읽고 조작할 수 있습니다. 자동화로 카카오 계정이 제한될 위험이 있고, 카카오페이도 카카오톡 안에 있습니다.",
+                "On, Muse may read and operate KakaoTalk. Automation can get a Kakao account restricted, and KakaoPay lives inside KakaoTalk.")),
+                Ui.row(this, 4));
+
+        Switch finance = new Switch(this);
+        finance.setText(s("금융·인증 앱 조작 허용 (기본 꺼짐)", "Allow finance/auth apps (off by default)"));
+        finance.setTextSize(15);
+        finance.setTextColor(Ui.ink(this));
+        finance.setChecked(policy.financeAllowed);
+        box.addView(finance, Ui.row(this, 10));
+        box.addView(Ui.caption(this, s(
+                "꺼져 있으면 알려진 한국 은행·카드·증권·토스·PASS·삼성페이 등을 막습니다. 켜면 읽고 조작할 수 있습니다. 목록은 최선을 다한 것일 뿐 완전하지 않습니다 — 목록에 없는 앱이나 일반 앱 안의 금융 화면(예: 네이버 안 네이버페이)은 못 잡으니, 아는 앱은 아래에 직접 더하세요.",
+                "Off, known Korean banks, cards, brokerages, Toss, PASS and Samsung Pay are blocked; on, Muse may read and operate them. Best-effort, not complete: an unlisted app, or a finance screen inside a general app, is not caught - add packages you know below.")),
+                Ui.row(this, 4));
+
+        EditText extra = Ui.field(this,
+                s("추가로 차단할 패키지 (쉼표 구분, 예: com.example.bank)",
+                        "Extra blocked packages (comma-separated)"), false, false);
+        extra.setText(AppPolicyStore.extraText(this));
+        box.addView(extra, Ui.row(this, 8));
+        box.addView(Ui.caption(this, s(
+                "여기 적은 패키지는 위 토글과 무관하게 항상 차단됩니다.",
+                "Packages named here are always blocked, whatever the switches say.")),
+                Ui.row(this, 4));
+
+        Runnable save = () -> AppPolicyStore.save(this, kakao.isChecked(), finance.isChecked(),
+                extra.getText().toString());
+        kakao.setOnCheckedChangeListener((v, on) -> save.run());
+        finance.setOnCheckedChangeListener((v, on) -> save.run());
+        box.addView(Ui.button(this, s("추가 차단 저장", "Save extra blocked packages"),
+                v -> save.run()), Ui.row(this, 8));
         return box;
     }
 

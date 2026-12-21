@@ -24,6 +24,12 @@ public final class AppState {
         return local != null && local == stopGeneration;
     }
 
+    /** Whether this thread is a test the user pressed in the app, not a remote command. */
+    public static boolean isLocalTest() {
+        Long local = LOCAL.get();
+        return local != null && local == stopGeneration;
+    }
+
     public static void setArmed(boolean value) {
         armed = value;
         if (!value) stopGeneration++;
