@@ -2,6 +2,8 @@ package io.github.papilion.musedive.phone;
 
 import android.content.Context;
 
+import io.github.papilion.musedive.core.AppPolicy;
+import io.github.papilion.musedive.core.AppPolicyStore;
 import io.github.papilion.musedive.core.AppState;
 import io.github.papilion.musedive.core.Json;
 
@@ -96,7 +98,9 @@ public final class PlanExecutor {
 
     public Map<String, Object> run(PilotPlan plan, long limitMs) {
         // The upstream safety policy refuses nothing but an empty plan: sending, paying and
-        // deleting are the user's and their agent's decision, and the guide says so. Kept.
+        // deleting are the user's and their agent's decision, and the guide says so. Kept,
+        // with one Android addition the user sets on the phone: the app operation policy
+        // (AppPolicy), checked before every step and on every OPEN target.
         if (plan.steps.isEmpty()) return report("blocked", "policy", null, new ArrayList<>(), 0);
         if (!AppState.isArmed()) {
             Map<String, Object> out = report("blocked", "cancelled", null, new ArrayList<>(), plan.steps.size());
@@ -162,6 +166,10 @@ public final class PlanExecutor {
             return "plan not verified (nothingChecked): every step ran (" + total + " in all), but the last "
                     + "action was not checked with SEE. Look with phone.screen before running any of them again.";
         }
+        if (reason.startsWith(AppPolicy.BLOCKED_CODE + ":")) {
+            return AppPolicy.refusalMessage(reason) + " The plan stopped" + at
+                    + "; earlier steps may already have happened.";
+        }
         if (reason.equals("cancelled")) {
             return "plan not verified (cancelled)" + at + ". The user stopped MuseDive during the run. "
                     + "Do not run it again unless asked.";
@@ -174,6 +182,15 @@ public final class PlanExecutor {
 
     private void perform(PilotPlan.Step step) throws Stop {
         check();
+        // App operation policy, per step, on what is in front now - so a plan may
+        // HOME its way out of a blocked app but never tap, type or even SEE inside
+        // one, including one an earlier step wandered into. OPEN is judged by its
+        // target package where the name is resolved; HOME and WAIT are escapes.
+        if (step.verb != PilotPlan.Verb.OPEN) {
+            String refused = AppPolicyStore.refusalCode(
+                    context, step.verb.name(), service().foregroundPackage());
+            if (refused != null) throw new Stop(refused);
+        }
         switch (step.verb) {
             case HOME:
                 baseline = goHome();
@@ -365,6 +382,9 @@ public final class PlanExecutor {
         check();
         MuseDiveAccessibilityService.OpenResult result = service.openApp(names);
         if (!result.ok) {
+            if (result.error != null && result.error.startsWith(AppPolicy.BLOCKED_CODE + ":")) {
+                throw new Stop(result.error.split(" ")[0]);   // app_policy_blocked:<package>
+            }
             throw new Stop(!AppState.isArmed() ? "cancelled"
                     : result.notFound ? "appNotFound" : "appNotOpened");
         }

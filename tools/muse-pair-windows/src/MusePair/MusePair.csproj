@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- 19041 = Windows 10 2004. The GATT server APIs themselves arrived in
+         15063 (1703) and peripheral-role advertising needs 1709+ hardware
+         support; 19041 is simply the oldest TFM worth targeting today.
+         This TFM is also what pulls in the WinRT projections
+         (Windows.Devices.Bluetooth.*) with zero NuGet packages. -->
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <AssemblyName>muse-pair</AssemblyName>
+    <RootNamespace>MusePair</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Self-contained single-file is a CI publish decision, not a project
+         default, so a plain `dotnet build`/`dotnet run` stays fast:
+           dotnet publish -r win-x64 (self-contained) \
+             -p:PublishSingleFile=true
+         No trimming: WinRT projections and reflection-free code do not need
+         the risk for a one-shot pairing helper. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MusePair.Core\MusePair.Core.csproj" />
+  </ItemGroup>
+
+</Project>

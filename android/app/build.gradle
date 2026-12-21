@@ -11,8 +11,8 @@ android {
         // 30: AccessibilityService.takeScreenshot. 34: typed foreground services.
         minSdk 30
         targetSdk 34
-        versionCode 1
-        versionName '0.1.0'
+        versionCode 2
+        versionName '0.1.1'
         // Korean default, English where the code carries it. This lives in
         // defaultConfig, not the android block: AGP 8.5 has no
         // resourceConfigurations on the android extension, and putting it

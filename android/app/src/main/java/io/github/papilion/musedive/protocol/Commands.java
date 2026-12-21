@@ -100,5 +100,6 @@ public final class Commands {
         + "- Coordinates are physical display pixels with origin `(0, 0)` at top-left; `phone.screen` and `device.health` give width and height.\n"
         + "- Commands run only while the user has armed MuseDive on the phone; `device.health` and this guide always answer. If a command is refused as not armed, stop and tell the user - do not retry in a loop.\n"
         + "- Some apps hide their contents from accessibility (banking, DRM, games, WebViews without text). Then texts may be empty and a screenshot may be blank; say so instead of guessing.\n"
-        + "- Never assume a previous screen layout is still open; apps reopen wherever they were left.\n";
+        + "- Never assume a previous screen layout is still open; apps reopen wherever they were left.\n"
+        + "- `app_policy_blocked:<package>` means the user has blocked that app in MuseDive's app operation policy on the phone (the KakaoTalk and finance/auth allowances are both off by default, so both are blocked): screen reading as well as taps and typing. It is a user setting, not an error - do not retry, do not work around it through another command or app, and do not try to change the setting; tell the user. `phone.home`, `device.health` and this guide still work.\n";
 }

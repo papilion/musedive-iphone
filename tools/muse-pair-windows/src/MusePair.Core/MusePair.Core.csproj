@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>MusePair.Core</AssemblyName>
+    <RootNamespace>MusePair.Core</RootNamespace>
+  </PropertyGroup>
+
+  <!-- No PackageReference on purpose: BCL only, so the WinRT app
+       (net8.0-windows) can reference this as-is. -->
+
+</Project>
