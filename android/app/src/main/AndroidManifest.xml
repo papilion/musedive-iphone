@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MuseDive for Android. Permissions are the minimum the features need, and each
+  one is explained in ANDROID.md. Nothing here hides the app: waiting always
+  shows a persistent notification with a stop action.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Muse bridge, pairing credential check, optional relay -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Voice turns; only while the user talks -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- QR scanning, and only that: asked for on the scan screen itself, so a
+         user who never scans is never asked. camera.capture stays a
+         screenshot, as upstream; nothing here opens the camera in the
+         background. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- The floating bubble over other apps, if the user turns it on. Granted
+         on a system screen, never assumed: OverlayBubble.show() returns false
+         without it, and the persistent notification carries the state either
+         way. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- The waiting foreground service and its persistent notification.
+         Types: dataSync (long-lived connections), microphone (voice turn while
+         another app is in front). The service only claims microphone when that
+         runtime permission is granted. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- BLE pairing peripheral only. No scan, no location. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+
+    <!-- phone.open finds an app by its visible name, so it must see installed
+         apps. This is a sideloaded build; a store build would need a policy
+         declaration or a narrower <queries> list. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- No camera, no QR scan; paste and Bluetooth pairing still work. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application
+        android:label="MuseDive"
+        android:icon="@drawable/ic_launcher"
+        android:theme="@style/AppTheme"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".app.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- One QR code, text back to the caller. Portrait, because the
+             preview letterboxing is written for one orientation. -->
+        <activity
+            android:name=".app.QrScanActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode" />
+
+        <service
+            android:name=".app.PilotService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|microphone" />
+
+        <service
+            android:name=".app.PilotTileService"
+            android:exported="true"
+            android:label="MuseDive"
+            android:icon="@drawable/ic_launcher"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".phone.MuseDiveAccessibilityService"
+            android:exported="true"
+            android:label="MuseDive"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Muse가 이 폰의 화면 글자를 읽고, 누르고, 입력하고, 스크린샷을 찍을 수 있게 합니다. MuseDive에서 \"준비하고 대기\"를 누른 동안만 명령을 받으며, 정지를 누르면 즉시 멈춥니다.</string>
+</resources>

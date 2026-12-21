@@ -1,0 +1,6 @@
+// AGP 8.5.2 needs Gradle 8.7+ and JDK 17. There is no wrapper jar in the repo:
+// CI pins Gradle 8.7 with gradle/actions/setup-gradle, and build-local.sh builds
+// without Gradle at all. Locally, any Gradle 8.7+ works.
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

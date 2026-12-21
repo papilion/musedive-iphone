@@ -1,0 +1,8 @@
+build/
+app/build/
+.gradle/
+local.properties
+debug.keystore
+*.apk
+# Fetched by build-local.sh, SHA256-checked. Never commit a jar.
+.deps/

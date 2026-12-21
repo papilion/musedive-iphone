@@ -1,0 +1,66 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.papilion.musedive'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'io.github.papilion.musedive'
+        // 30: AccessibilityService.takeScreenshot. 34: typed foreground services.
+        minSdk 30
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+        // Korean default, English where the code carries it. This lives in
+        // defaultConfig, not the android block: AGP 8.5 has no
+        // resourceConfigurations on the android extension, and putting it
+        // there fails configuration before any task runs.
+        // resConfigs, not resourceConfigurations += [...]: the property is a
+        // read-only MutableSet in the AGP 8.5 DSL, so Groovy += (which builds
+        // a new set and assigns it back) is not a safe spelling either.
+        resConfigs 'ko', 'en'
+    }
+
+    buildTypes {
+        release {
+            // Debug signing on purpose: this is a sideloaded community build and
+            // there is no release keystore in the repo. The APK is installable
+            // but not store-publishable, and its signature proves nothing about
+            // who built it - the SHA256 next to a release is the check.
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+        // Korean string literals throughout the sources; do not leave the
+        // source encoding to whatever locale the build machine happens to have.
+        encoding 'UTF-8'
+    }
+
+    testOptions {
+        unitTests {
+            // The pure-logic tests touch static helpers on classes that also
+            // extend or reference Android types (PixelAvatar extends View).
+            // Return defaults from the stubbed android.jar instead of throwing
+            // "Stub!" if class loading reaches an Android method.
+            returnDefaultValues true
+        }
+    }
+}
+
+dependencies {
+    // One runtime dependency, and it earns its place: ZXing core decodes the
+    // pairing QR. Pure Java, no transitive dependencies, Apache-2.0, no Play
+    // services - a QR decoder is not something to hand-roll next to the own
+    // JSON, own WebSocket and own X25519. Camera2 is platform, so there is no
+    // CameraX. build-local.sh fetches this same jar from Maven Central and
+    // checks its SHA256; keep the version in step with it.
+    implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+}
