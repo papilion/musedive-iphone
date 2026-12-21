@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The UI is built in code and paints its own Instrument colours for both
+         themes; this only removes the action bar and the default window flash. -->
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#E4E4E1</item>
+        <item name="android:statusBarColor">#E4E4E1</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#E4E4E1</item>
+    </style>
+</resources>

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Lets Muse read screen text, tap, type and take screenshots on this phone. Commands are accepted only while MuseDive is waiting, and stop ends control at once.</string>
+</resources>

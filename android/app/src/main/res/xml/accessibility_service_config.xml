@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Screen text, gestures and screenshots for Muse, only while the user has the
+  app waiting (the bridge refuses commands otherwise). canTakeScreenshot needs
+  API 30, which is why minSdk is 30.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true"
+    android:canTakeScreenshot="true"
+    android:canRequestTouchExplorationMode="false"
+    android:notificationTimeout="100"
+    android:description="@string/accessibility_description" />
