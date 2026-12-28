@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- 19041 = Windows 10 2004; same TFM as the pairing helper. It pulls in the
+         WinRT projections (Windows.Devices.Bluetooth.*) with zero NuGet packages.
+         EnableWindowsTargeting lets Linux CI/dev machines cross-build and publish
+         the win-x64 single file; the app itself runs on Windows only. -->
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <!-- UseWPF only for its reference set: UIAutomationClient/Types ship with
+         the WPF side of the WindowsDesktop ref pack. No WPF UI is used. -->
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>musedive-windows</AssemblyName>
+    <RootNamespace>MuseDive.Windows</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>0.1.9</Version>
+    <!-- UI Automation client assemblies ship in the WindowsDesktop ref pack;
+         they are not referenced by default in a WinForms project. -->
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MuseDive.Core\MuseDive.Core.csproj" />
+  </ItemGroup>
+</Project>

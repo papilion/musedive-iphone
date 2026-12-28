@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MuseDive.Core.Tests</AssemblyName>
+    <RootNamespace>MuseDive.Core.Tests</RootNamespace>
+  </PropertyGroup>
+  <!-- Plain console runner, no NuGet packages: dotnet run, exit 1 on any failure. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MuseDive.Core\MuseDive.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MuseDive.Core</AssemblyName>
+    <RootNamespace>MuseDive.Core</RootNamespace>
+    <!-- No PackageReference on purpose: BCL only, same rule as the pairing helper. -->
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MuseDive.Core.Tests" />
+  </ItemGroup>
+</Project>
