@@ -91,7 +91,9 @@ internal sealed class WindowsDesktop : IDesktop
 
     // ------------------------------------------------------------------ capture
 
-    public Snapshot Capture()
+    public Snapshot Capture() => Capture(retry: true);
+
+    private Snapshot Capture(bool retry)
     {
         var watch = Stopwatch.StartNew();
         Rectangle screen = SystemInformation.VirtualScreen;
@@ -126,6 +128,12 @@ internal sealed class WindowsDesktop : IDesktop
                 if (rows.Count > 0) items = ScreenBrief.MergeOcr(items, rows);
             }
         }
+        // Foreground drifted while we read (UIA + OCR can take seconds):
+        // the items may belong to a window that is no longer in front, and
+        // an OCR screenshot may show the occluder. Re-read once against the
+        // new foreground instead of reporting the stale window.
+        if (retry && fgHwnd != IntPtr.Zero && GetForegroundWindow() != fgHwnd)
+            return Capture(retry: false);
         watch.Stop();
         return new Snapshot(screen.Width, screen.Height, foreground, windows, items,
             Settled: false, CaptureMs: watch.ElapsedMilliseconds, SettleMs: 0,

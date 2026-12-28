@@ -28,6 +28,14 @@ internal static class OcrFallback
     private static bool _engineTried;
     private static readonly object EngineLock = new();
 
+    // Last successful read, keyed by window rect + sampled-pixel hash.
+    // SEE rechecks and repeated phone.screen calls on an unchanged window
+    // reuse it instead of paying a full tiled OCR every capture (the
+    // measured 10.8 s worst case was largely repeat work).
+    private static (Rectangle Rect, long Hash, List<TextItem> Rows,
+        string Status)? _cache;
+    private static readonly object CacheLock = new();
+
     public static (List<TextItem> Rows, string Status) Read(WindowInfo window)
     {
         OcrEngine? engine = Engine();
@@ -43,59 +51,52 @@ internal static class OcrFallback
 
         // Measured on the notebook (v0.1.6): at native resolution the
         // English menus/status bar read fine but the small Korean body text
-        // was dropped or garbled. Upscale 2x; windows too large for the
-        // engine limit at 2x are OCR'd in overlapping tiles and merged.
+        // was dropped or garbled. Upscale; windows too large for the engine
+        // limit are OCR'd in overlapping tiles and merged. v0.1.11 speed:
+        // tiles run in parallel (own engine each, max 4), tiles are larger
+        // with less overlap, scale 2.5x, and an unchanged window reuses the
+        // cached rows. Target: full-window OCR under ~3 s, repeat ~0 ms.
         try
         {
             using var shot = new Bitmap(rect.Width, rect.Height);
             using (Graphics g = Graphics.FromImage(shot))
                 g.CopyFromScreen(rect.X, rect.Y, 0, 0, rect.Size);
 
-            var rows = new List<TextItem>();
-            int lines = 0, tiles = 0;
-            foreach (Rectangle tile in Tiles(rect.Width, rect.Height))
+            long hash = SampleHash(shot);
+            lock (CacheLock)
             {
-                tiles++;
-                double scale = Math.Min(3.0,
-                    (double)OcrEngine.MaxImageDimension
-                        / Math.Max(tile.Width, tile.Height));
-                int imgW = Math.Max(1, (int)Math.Round(tile.Width * scale));
-                int imgH = Math.Max(1, (int)Math.Round(tile.Height * scale));
-                using Bitmap crop = shot.Clone(tile, shot.PixelFormat);
-                using Bitmap image = Binarize(Resize(crop, imgW, imgH));
-                using var bitmap = new SoftwareBitmap(
-                    BitmapPixelFormat.Bgra8, imgW, imgH,
-                    BitmapAlphaMode.Premultiplied);
-                bitmap.CopyFromBuffer(
-                    CryptographicBuffer.CreateFromByteArray(ToBgra(image)));
-                Task<OcrResult> task = engine.RecognizeAsync(bitmap).AsTask();
-                if (!task.Wait(TimeSpan.FromSeconds(6)))
-                    return (new List<TextItem>(), "ocr_timeout: exceeded 6000 ms");
-                OcrResult result = task.Result;
-                lines += result.Lines.Count;
-                foreach (OcrLine line in result.Lines)
-                {
-                    string text = line.Text.Trim();
-                    if (text.Length == 0 || line.Words.Count == 0) continue;
-                    AddRow(rows, Row(text, Union(line.Words, 0, line.Words.Count),
-                        rect, tile, scale));
-                    // Word n-grams so a plan SEE for a phrase inside a
-                    // longer line still exact-matches.
-                    for (int n = 2; n <= 4 && n < line.Words.Count; n++)
-                        for (int i = 0; i + n <= line.Words.Count; i++)
-                        {
-                            string phrase = string.Join(" ",
-                                line.Words.Skip(i).Take(n).Select(w => w.Text));
-                            AddRow(rows, Row(phrase,
-                                Union(line.Words, i, n), rect, tile, scale)
-                                with { ControlType = "OcrPhrase" });
-                        }
-                }
-                if (rows.Count >= 400) break;
+                if (_cache is { } c && c.Rect == rect && c.Hash == hash)
+                    return (c.Rows, c.Status + ", cached");
             }
-            return (rows, "ocr_ok: " + lines + " lines, " + rows.Count
-                + " rows, tiles=" + tiles + ", lang="
-                + engine.RecognizerLanguage.LanguageTag);
+
+            List<Rectangle> tiles = Tiles(rect.Width, rect.Height).ToList();
+            var perTile = new (List<TextItem> Rows, int Lines)[tiles.Count];
+            using var gate = new SemaphoreSlim(4);
+            Task[] tasks = tiles.Select((tile, index) => Task.Run(() =>
+            {
+                gate.Wait();
+                try { perTile[index] = ReadTile(shot, rect, tile); }
+                finally { gate.Release(); }
+            })).ToArray();
+            if (!Task.WaitAll(tasks, TimeSpan.FromSeconds(8)))
+                return (new List<TextItem>(), "ocr_timeout: exceeded 8000 ms");
+
+            var rows = new List<TextItem>();
+            int lines = 0;
+            foreach ((List<TextItem> tileRows, int tileLines) in perTile)
+            {
+                lines += tileLines;
+                foreach (TextItem row in tileRows)
+                {
+                    AddRow(rows, row);
+                    if (rows.Count >= 400) break;
+                }
+            }
+            string status = "ocr_ok: " + lines + " lines, " + rows.Count
+                + " rows, tiles=" + tiles.Count + ", lang="
+                + engine.RecognizerLanguage.LanguageTag;
+            lock (CacheLock) _cache = (rect, hash, rows, status);
+            return (rows, status);
         }
         catch (Exception e)
         {
@@ -106,12 +107,82 @@ internal static class OcrFallback
         }
     }
 
-    /// <summary>Overlapping tiles, each small enough for a 2x upscale.</summary>
+    private static (List<TextItem> Rows, int Lines) ReadTile(
+        Bitmap shot, Rectangle rect, Rectangle tile)
+    {
+        OcrEngine engine = NewEngine()
+            ?? throw new InvalidOperationException("OCR engine unavailable");
+        double scale = Math.Min(2.5,
+            (double)OcrEngine.MaxImageDimension
+                / Math.Max(tile.Width, tile.Height));
+        int imgW = Math.Max(1, (int)Math.Round(tile.Width * scale));
+        int imgH = Math.Max(1, (int)Math.Round(tile.Height * scale));
+        Bitmap crop;
+        lock (shot) crop = shot.Clone(tile, shot.PixelFormat);
+        using Bitmap owned = crop;
+        using Bitmap image = Binarize(Resize(owned, imgW, imgH));
+        using var bitmap = new SoftwareBitmap(
+            BitmapPixelFormat.Bgra8, imgW, imgH,
+            BitmapAlphaMode.Premultiplied);
+        bitmap.CopyFromBuffer(
+            CryptographicBuffer.CreateFromByteArray(ToBgra(image)));
+        OcrResult result = engine.RecognizeAsync(bitmap).AsTask()
+            .GetAwaiter().GetResult();
+        var rows = new List<TextItem>();
+        foreach (OcrLine line in result.Lines)
+        {
+            string text = line.Text.Trim();
+            if (text.Length == 0 || line.Words.Count == 0) continue;
+            AddRow(rows, Row(text, Union(line.Words, 0, line.Words.Count),
+                rect, tile, scale));
+            // Word n-grams so a plan SEE for a phrase inside a
+            // longer line still exact-matches.
+            for (int n = 2; n <= 4 && n < line.Words.Count; n++)
+                for (int i = 0; i + n <= line.Words.Count; i++)
+                {
+                    string phrase = string.Join(" ",
+                        line.Words.Skip(i).Take(n).Select(w => w.Text));
+                    AddRow(rows, Row(phrase,
+                        Union(line.Words, i, n), rect, tile, scale)
+                        with { ControlType = "OcrPhrase" });
+                }
+        }
+        return (rows, result.Lines.Count);
+    }
+
+    /// <summary>Cheap change detector: FNV over a sampled pixel grid.</summary>
+    private static long SampleHash(Bitmap shot)
+    {
+        var area = new Rectangle(0, 0, shot.Width, shot.Height);
+        BitmapData data = shot.LockBits(area, ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = data.Stride;
+            var buffer = new byte[stride * shot.Height];
+            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+            long hash = unchecked((long)1469598103934665603UL);
+            int stepY = Math.Max(1, shot.Height / 64);
+            int stepX = Math.Max(1, shot.Width / 64);
+            for (int y = 0; y < shot.Height; y += stepY)
+                for (int x = 0; x < shot.Width; x += stepX)
+                {
+                    int i = y * stride + x * 4;
+                    hash = unchecked((hash ^ buffer[i]) * 1099511628211L);
+                    hash = unchecked((hash ^ buffer[i + 1]) * 1099511628211L);
+                    hash = unchecked((hash ^ buffer[i + 2]) * 1099511628211L);
+                }
+            return hash;
+        }
+        finally { shot.UnlockBits(data); }
+    }
+
+    /// <summary>Overlapping tiles, each small enough for the upscale.</summary>
     private static IEnumerable<Rectangle> Tiles(int width, int height)
     {
-        int tileW = Math.Min(width, 850), tileH = Math.Min(height, 850);
-        int stepX = Math.Max(1, (int)(tileW * 0.85));
-        int stepY = Math.Max(1, (int)(tileH * 0.85));
+        int tileW = Math.Min(width, 1100), tileH = Math.Min(height, 1100);
+        int stepX = Math.Max(1, (int)(tileW * 0.88));
+        int stepY = Math.Max(1, (int)(tileH * 0.88));
         for (int y = 0; ; y += stepY)
         {
             int top = Math.Min(y, height - tileH);
@@ -141,14 +212,19 @@ internal static class OcrFallback
         {
             if (_engineTried) return _engine;
             _engineTried = true;
-            try
-            {
-                _engine = OcrEngine.TryCreateFromLanguage(new Language("ko-KR"))
-                    ?? OcrEngine.TryCreateFromUserProfileLanguages();
-            }
-            catch (Exception) { _engine = null; }
+            _engine = NewEngine();
             return _engine;
         }
+    }
+
+    private static OcrEngine? NewEngine()
+    {
+        try
+        {
+            return OcrEngine.TryCreateFromLanguage(new Language("ko-KR"))
+                ?? OcrEngine.TryCreateFromUserProfileLanguages();
+        }
+        catch (Exception) { return null; }
     }
 
     private static TextItem Row(string text, global::Windows.Foundation.Rect r,
