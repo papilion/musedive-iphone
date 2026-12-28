@@ -15,7 +15,7 @@ public static class Commands
     public const string ModelId = "musedive-windows";
     /// <summary>Same server-side gadget family value the Android gadget sends.</summary>
     public const string Platform = "linux";
-    public const string Version = "0.1.9";
+    public const string Version = "0.1.10";
 
     public const string PlanRule =
         "RULE - before anything else: if the job needs 2 or more steps and you know them, "

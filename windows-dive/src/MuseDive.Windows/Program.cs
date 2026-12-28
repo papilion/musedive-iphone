@@ -73,11 +73,13 @@ internal sealed class MainForm : Form
     private readonly TextBox _pasteBox = new();
     private readonly ListBox _logBox = new();
     private bool _reallyExit;
+    private bool _allowShow;   // false only for the initial --tray start
     private CancellationTokenSource? _bleCts;
 
     public MainForm(bool startInTray = false)
     {
         _startInTray = startInTray;
+        _allowShow = !startInTray;
         Text = "MuseDive Windows v" + Commands.Version;
         Size = new Size(620, 640);
         MinimumSize = new Size(540, 520);
@@ -137,12 +139,28 @@ internal sealed class MainForm : Form
     protected override void SetVisibleCore(bool value)
     {
         // Autostart launches straight to the tray; the icon stays visible.
-        if (_startInTray && !IsHandleCreated)
+        // The constructor already created the handle, so gate on _allowShow
+        // (cleared only by an explicit tray "열기"), not on IsHandleCreated:
+        // Application.Run's first Show must not surface the window.
+        if (value && !_allowShow)
         {
-            CreateHandle();
+            if (!IsHandleCreated) CreateHandle();
             value = false;
         }
         base.SetVisibleCore(value);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        // WM_CLOSE (X button, Alt+F4, external SendMessage) hides to the
+        // tray. Only the tray menu's 종료 (_reallyExit) really closes.
+        const int WmClose = 0x0010;
+        if (m.Msg == WmClose && !_reallyExit)
+        {
+            Hide();
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     private static IReadOnlyList<string> ParseExtra(string text) =>
@@ -291,6 +309,7 @@ internal sealed class MainForm : Form
 
     private void ShowMain()
     {
+        _allowShow = true;
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
@@ -298,7 +317,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_reallyExit && e.CloseReason == CloseReason.UserClosing)
+        if (!_reallyExit && e.CloseReason != CloseReason.WindowsShutDown)
         {
             // Close hides to tray; the tray icon (and its state) stays visible.
             e.Cancel = true;
