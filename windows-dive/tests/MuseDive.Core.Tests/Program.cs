@@ -42,6 +42,7 @@ internal static class Program
             ("executor: finance window blocked mid-plan", ExecutorPolicy),
             ("executor: scroll until finds below-fold label", ExecutorScrollUntil),
             ("executor: not armed does nothing", ExecutorNotArmed),
+            ("executor: SEE foreground drift reports cause", ExecutorSeeDrift),
             ("handler: tap by label returns brief + timings", HandlerTap),
             ("handler: type Korean + enter, committed read-back", HandlerType),
             ("handler: right click, key combo, drag, scroll", HandlerInputs),
@@ -465,6 +466,8 @@ internal static class Program
         public List<string> Actions = new();
         public string Typed = "";
         public int ScrollsUntilReveal = -1;   // label appears after N scrolls
+        public WindowInfo? DriftTo;           // foreground changes after 1st capture
+        private int _captures;
         public string RevealLabel = "";
         private int _scrollCount;
 
@@ -472,6 +475,7 @@ internal static class Program
 
         public Snapshot Capture()
         {
+            if (DriftTo != null && ++_captures > 1) ForegroundWindow = DriftTo;
             // Scrolling shifts content, like a real page (fingerprint changes).
             var items = Items.Select(i => i with { Y = i.Y - _scrollCount * 10 }).ToList();
             if (Typed.Length > 0)
@@ -584,6 +588,19 @@ internal static class Program
         JsonObject report = executor.Run(
             "ADVPILOT 1; SCROLL UNTIL 개인 설정; TAP 개인 설정; SEE 파일; END");
         Eq("verified", JsonUtil.Str(report, "outcome", ""), "scroll until verified");
+    }
+
+    private static void ExecutorSeeDrift()
+    {
+        var desktop = new FakeDesktop { DriftTo = Win("다른 창", "other") };
+        var executor = new PlanExecutor(desktop, new FakeState());
+        JsonObject report = executor.Run("ADVPILOT 1; SEE 없는본문; END");
+        Eq("notSeenForegroundChanged", JsonUtil.Str(report, "reason", ""),
+            "drift cause in reason");
+        JsonObject step = (JsonObject)((JsonArray)report["steps"]!)[0]!;
+        Eq("다른 창", JsonUtil.Str(step, "foreground_title", ""),
+            "drift foreground reported");
+        True(step["see_captures"] != null, "capture count reported");
     }
 
     private static void ExecutorNotArmed()

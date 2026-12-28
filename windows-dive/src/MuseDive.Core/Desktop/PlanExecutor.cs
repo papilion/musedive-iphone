@@ -264,21 +264,62 @@ public sealed class PlanExecutor
     private void See(PilotPlan.Step step)
     {
         // Event-driven first look, then quiet-wait rechecks within a bound.
+        // A capture can itself take seconds (OCR fallback), so the bound is
+        // checked between captures and a foreground drift mid-SEE extends it
+        // once: the window we were watching left, wait for the new one to
+        // settle and look again instead of failing on the wrong window.
         long end = Environment.TickCount64 + 2500;
+        bool extended = false;
+        int captures = 0;
+        WindowInfo? firstFg = null;
+        Snapshot? last = null;
         while (true)
         {
             Check();
             Snapshot s = _desktop.Capture();
+            captures++;
+            last = s;
+            firstFg ??= s.Foreground;
             foreach (string label in step.Labels)
                 if (ScreenBrief.ExactMatches(s.Items, label).Count > 0)
                 {
                     _unchecked = false;
+                    if (captures > 1)
+                        _stepDetail = new JsonObject
+                        {
+                            ["see_captures"] = captures,
+                            ["foreground_changed"] = Drifted(firstFg, s.Foreground),
+                        };
                     return;
                 }
-            if (Environment.TickCount64 >= end) throw new Stop("notSeen");
+            bool drifted = Drifted(firstFg, s.Foreground);
+            if (drifted && !extended)
+            {
+                extended = true;
+                end = Math.Max(end, Environment.TickCount64 + 3000);
+            }
+            if (Environment.TickCount64 >= end)
+            {
+                // Fail with the cause, not just notSeen: which window was
+                // actually in front, whether it drifted, and OCR state.
+                _stepDetail = new JsonObject
+                {
+                    ["see_captures"] = captures,
+                    ["foreground_changed"] = drifted,
+                    ["foreground_title"] = last.Foreground?.Title ?? "",
+                    ["foreground_process"] = last.Foreground?.Process ?? "",
+                    ["ocr_status"] = last.OcrStatus ?? "",
+                };
+                throw new Stop(drifted ? "notSeenForegroundChanged" : "notSeen");
+            }
             _desktop.WaitQuiet(100, 400, _state.CancelToken);
         }
     }
+
+    private static bool Drifted(WindowInfo? a, WindowInfo? b) =>
+        a != null && b != null &&
+        ((a.Handle != 0 && b.Handle != 0 && a.Handle != b.Handle)
+            || a.Title != b.Title || a.Process != b.Process);
 
     private void Scroll(PilotPlan.Step step)
     {
