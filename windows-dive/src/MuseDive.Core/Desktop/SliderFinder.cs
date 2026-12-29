@@ -479,8 +479,9 @@ public static class SliderControl
     private static Outcome? TrackClickFallback(
         IDesktop desktop, IAppState state, double fraction,
         IReadOnlyList<string> expectLabels, (int X, int Y) anchor,
-        int attempts, int candidates)
+        int attempts, int candidates, out string diagnostic)
     {
+        diagnostic = "";
         double? expectValue = expectLabels.Select(SpeedValue)
             .FirstOrDefault(v => v != null);
         // Fraction maps onto the measured 0.5..2.0 range; an EXPECT speed
@@ -493,25 +494,54 @@ public static class SliderControl
         int trackEndX = anchor.X + (int)Math.Round(-54 * scale);
         int targetX = anchor.X + (int)Math.Round((-354 + 150 * value) * scale);
         int targetY = anchor.Y;
-        int fx = targetX - frame.OriginX, fy = targetY - frame.OriginY;
-        if (fx < 0 || fy < 0 || fx >= frame.Width || fy >= frame.Height)
+        int fx = targetX - frame.OriginX;
+        if (fx < 0 || fx >= frame.Width)
+        {
+            diagnostic = "fallback target x=" + targetX + " outside frame";
             return null;
+        }
         // Line evidence: along the estimated track row, pixels must
         // contrast the rows just above/below for most of the segment.
         // No line (panel closed, geometry wrong) -> no click at all.
+        // The anchor is the label centre from OCR/UIA, which can sit a
+        // few pixels off the track centre, so probe nearby rows and
+        // click the row with the strongest evidence (same threshold).
         int off = Math.Max(10, (int)Math.Round(16 * scale));
+        int rowStep = Math.Max(2, (int)Math.Round(4 * scale));
+        int rowRange = Math.Max(6, (int)Math.Round(14 * scale));
         int hit = 0, total = 0;
-        for (int x = trackStartX; x <= trackEndX; x += 4)
+        double bestRowScore = -1;
+        for (int dy = -rowRange; dy <= rowRange; dy += rowStep)
         {
-            int lx = x - frame.OriginX;
-            if (lx < 0 || lx >= frame.Width
-                || fy - off < 0 || fy + off >= frame.Height) continue;
-            total++;
-            var on = frame.At(lx, fy);
-            if (Diff(on, frame.At(lx, fy - off)) > 35
-                && Diff(on, frame.At(lx, fy + off)) > 35) hit++;
+            int fy = anchor.Y + dy - frame.OriginY;
+            if (fy - off < 0 || fy + off >= frame.Height) continue;
+            int rowHit = 0, rowTotal = 0;
+            for (int x = trackStartX; x <= trackEndX; x += 4)
+            {
+                int lx = x - frame.OriginX;
+                if (lx < 0 || lx >= frame.Width) continue;
+                rowTotal++;
+                var on = frame.At(lx, fy);
+                if (Diff(on, frame.At(lx, fy - off)) > 35
+                    && Diff(on, frame.At(lx, fy + off)) > 35) rowHit++;
+            }
+            // Equal evidence: prefer the row nearest the anchor (track
+            // centre, not its top edge, which a click could miss).
+            double rowScore = rowTotal >= 10
+                ? (double)rowHit / rowTotal - Math.Abs(dy) * 0.002 : -1;
+            if (rowScore > bestRowScore)
+            {
+                bestRowScore = rowScore;
+                hit = rowHit; total = rowTotal; targetY = anchor.Y + dy;
+            }
         }
-        if (total < 10 || hit < 0.55 * total) return null;
+        if (total < 10 || hit < 0.55 * total)
+        {
+            diagnostic = "fallback line evidence " + hit + "/" + total
+                + " at estimated track row y~" + anchor.Y
+                + " (need >=55%); nothing was pressed";
+            return null;
+        }
         desktop.Hover(targetX, targetY, 120);
         desktop.Click(targetX, targetY, "left", false, 0);
         desktop.WaitQuiet(120, 700, state.CancelToken);
@@ -550,8 +580,14 @@ public static class SliderControl
         // anchor is re-hovered meanwhile so auto-hiding player controls
         // (Netflix hides them ~3s after the last mouse move) stay up.
         long startTick = Environment.TickCount64;
-        long deadline = startTick + 3000;
-        bool everAmbiguous = false;
+        // With an anchor+EXPECT the track-click fallback needs a
+        // sustained not-found window after any transient ambiguity /
+        // panel animation, so allow a longer search (keep-alive
+        // hovers below stop the player controls auto-hiding).
+        long deadline = startTick
+            + (anchor != null && expectLabels is { Count: > 0 } ? 4500 : 3000);
+        long notFoundSince = -1;
+        string fallbackDiagnostic = "";
         long lastKeepAlive = Environment.TickCount64;
         int attempts = 0;
         string lastReason = "sliderNotFound";
@@ -568,7 +604,15 @@ public static class SliderControl
             lastCandidates = first.Candidates;
             if (first.Best == null)
             {
-                everAmbiguous |= first.Ambiguous;
+                // Continuous not-found window for the fallback guard:
+                // a transient ambiguous frame (seek bar / video content
+                // look-alike during panel animation) used to latch a
+                // permanent veto and the fallback was never reached,
+                // ending as sliderNotFound. What matters for safety
+                // is no ambiguity/candidate at click time.
+                if (first.Ambiguous) notFoundSince = -1;
+                else if (notFoundSince < 0)
+                    notFoundSince = Environment.TickCount64;
                 lastReason = first.Ambiguous ? "sliderAmbiguous" : "sliderNotFound";
                 lastDetail = first.Ambiguous
                     ? first.Candidates + " sliders look alike; narrow with near_label/region"
@@ -578,6 +622,7 @@ public static class SliderControl
             {
                 SliderFinder.Slider slider = first.Best;
                 lastSeen = slider;
+                notFoundSince = -1;
                 // Fresh frame immediately before pressing: a stale handle
                 // position is how a seek/speed drag lands on the video
                 // and pauses it.
@@ -612,23 +657,32 @@ public static class SliderControl
                 }
             }
             // Fallback click on the estimated track point: only when
-            // detection keeps finding nothing (never on ambiguity, where
-            // a look-alike could be the seek bar), an anchor and a
-            // mandatory EXPECT verification exist, and ~0.9s of retries
-            // already failed. Line evidence inside decides the click.
-            if (!everAmbiguous && lastReason == "sliderNotFound"
+            // detection has found nothing for a sustained ~0.9s window
+            // (never while ambiguity/a candidate is present, where a
+            // look-alike could be the seek bar), an anchor and a
+            // mandatory EXPECT verification exist. Line evidence
+            // inside decides the click; its diagnostic is kept so a
+            // sliderNotFound result says whether the fallback was
+            // reached and why it did not click.
+            if (lastReason == "sliderNotFound" && notFoundSince >= 0
                 && anchor is { } anchorPoint
                 && expectLabels is { Count: > 0 }
-                && Environment.TickCount64 - startTick >= 900
-                && !state.CancelToken.IsCancellationRequested
-                && TrackClickFallback(desktop, state, fraction,
-                    expectLabels, anchorPoint, attempts, lastCandidates)
-                    is { } fallback)
-                return fallback;
+                && Environment.TickCount64 - notFoundSince >= 900
+                && !state.CancelToken.IsCancellationRequested)
+            {
+                if (TrackClickFallback(desktop, state, fraction,
+                        expectLabels, anchorPoint, attempts, lastCandidates,
+                        out string diagnostic) is { } fallback)
+                    return fallback;
+                fallbackDiagnostic = diagnostic;
+            }
             if (Environment.TickCount64 >= deadline
                 || state.CancelToken.IsCancellationRequested)
                 return new Outcome(false, lastReason, lastSeen, null, false,
-                    lastDetail + " (after " + attempts + " attempts)",
+                    lastDetail
+                    + (fallbackDiagnostic.Length > 0
+                        ? "; " + fallbackDiagnostic : "")
+                    + " (after " + attempts + " attempts)",
                     attempts, lastCandidates);
             if (anchor is { } a
                 && Environment.TickCount64 - lastKeepAlive >= 700)
