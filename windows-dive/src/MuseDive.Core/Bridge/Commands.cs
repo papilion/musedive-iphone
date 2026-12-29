@@ -15,7 +15,7 @@ public static class Commands
     public const string ModelId = "musedive-windows";
     /// <summary>Same server-side gadget family value the Android gadget sends.</summary>
     public const string Platform = "linux";
-    public const string Version = "0.1.14";
+    public const string Version = "0.1.15";
 
     public const string PlanRule =
         "RULE - before anything else: if the job needs 2 or more steps and you know them, "
@@ -141,8 +141,11 @@ public static class Commands
             + "to that fraction of its track (1 = right end = fastest/loudest) and "
             + "verifies the handle afterwards; near_label or region_* narrows the "
             + "search, expect_label (e.g. 1.5x) verifies when the menu closes. "
-            + "Nothing is pressed when no slider or two alike are found - never "
-            + "guess-drag a video surface, a missed press pauses playback." + result,
+            + "Nothing is pressed when two alike are found; when none is found "
+            + "but near_label + expect_label (e.g. 1.5x) are given and a track "
+            + "line is visible left of the label, one click lands on the "
+            + "estimated track point for that speed and expect_label must "
+            + "verify it - never an unverified guess on a video surface." + result,
             new JsonObject(),
             new JsonObject
             {
@@ -251,9 +254,11 @@ public static class Commands
         + "- Playback-speed slider to the right end (1.5x), e.g. Netflix: "
         + "`ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END` - "
         + "TAP the speed button first (hover alone does not open that panel, and "
-        + "player controls auto-hide); SLIDE reuses the tapped point, presses only "
-        + "a detected handle and verifies it, so it never guess-clicks the video "
-        + "(which would pause it).\n"
+        + "player controls auto-hide); SLIDE reuses the tapped point, drags a "
+        + "detected handle and verifies it; if detection finds nothing but the "
+        + "track line shows left of the label, it clicks the estimated 1.5x "
+        + "track point once and EXPECT must verify - no unverified guess-click "
+        + "on the video (which would pause it).\n"
         + "- Only open-and-click-one-label? `phone.open` with `then=<exact label>` does it "
         + "in one call (`then_scroll=true` to scroll to it first, `then_see=<label>` to "
         + "verify). Longer than that is a plan.\n"
