@@ -113,7 +113,11 @@ public sealed class CommandHandler
             payload["settled"] = settled;
             return payload;
         }
-        ScreenBrief.Result brief = ScreenBrief.Filter(s.Items, full);
+        // A capture that landed on a blocked window (final plan snapshot,
+        // post-action read, drift during OCR) must not serialize its texts.
+        bool blockedFg = _state.Policy.IsBlocked(s.Foreground);
+        ScreenBrief.Result brief = ScreenBrief.Filter(
+            blockedFg ? Array.Empty<TextItem>() : s.Items, full);
         var texts = new JsonArray();
         foreach (TextItem item in brief.Rows)
         {
@@ -147,6 +151,7 @@ public sealed class CommandHandler
         payload["foreground"] = WindowJson(s.Foreground);
         var windows = new JsonArray();
         foreach (WindowInfo win in s.Windows) windows.Add(WindowJson(win));
+        if (blockedFg) payload["policy_blocked"] = true;
         payload["windows"] = windows;
         if (s.OcrStatus != null) payload["ocr_status"] = s.OcrStatus;
         payload["timings"] = new JsonObject
@@ -160,9 +165,10 @@ public sealed class CommandHandler
         return payload;
     }
 
-    private static JsonObject? WindowJson(WindowInfo? w) => w == null ? null : new JsonObject
+    private JsonObject? WindowJson(WindowInfo? w) => w == null ? null : new JsonObject
     {
-        ["title"] = w.Title,
+        // Blocked window titles can carry account/auth detail; never emit.
+        ["title"] = _state.Policy.IsBlocked(w) ? "(blocked)" : w.Title,
         ["process"] = w.Process,
         ["active"] = w.Active,
         ["x"] = w.X,

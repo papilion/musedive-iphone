@@ -49,6 +49,8 @@ internal static class Program
             ("handler: blocked window refuses screen + tap, home escapes", HandlerPolicy),
             ("handler: open then tap in one call", HandlerOpenThen),
             ("handler: health + guide answer while disarmed shape", HandlerHealthGuide),
+            ("handler: blocked final snapshot texts stripped", HandlerBlockedSnapshot),
+            ("executor: disarm during tap search stops click", ExecutorDisarmBeforeClick),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -469,12 +471,14 @@ internal static class Program
         public WindowInfo? DriftTo;           // foreground changes after 1st capture
         private int _captures;
         public string RevealLabel = "";
+        public Action? OnCapture;
         private int _scrollCount;
 
         public WindowInfo? Foreground() => ForegroundWindow;
 
         public Snapshot Capture()
         {
+            OnCapture?.Invoke();
             if (DriftTo != null && ++_captures > 1) ForegroundWindow = DriftTo;
             // Scrolling shifts content, like a real page (fingerprint changes).
             var items = Items.Select(i => i with { Y = i.Y - _scrollCount * 10 }).ToList();
@@ -712,5 +716,41 @@ internal static class Program
         JsonObject guide = handler.Handle("device.guide", new JsonObject());
         True(JsonUtil.Str(Payload(guide), "guide", "").Contains("phone.run"),
             "guide returned");
+    }
+
+    private static void HandlerBlockedSnapshot()
+    {
+        var desktop = new FakeDesktop
+        {
+            ForegroundWindow = Win("KB국민은행 계좌 123-456", "chrome"),
+        };
+        desktop.Items = new List<TextItem>
+        {
+            new("잔액 1,000,000원", 400, 300, 300, 40),
+        };
+        var handler = new CommandHandler(desktop, new FakeState());
+        JsonObject result = handler.Handle("phone.run",
+            new JsonObject { ["plan"] = "ADVPILOT 1; HOME; WAIT 0.1; END" });
+        var payload = (JsonObject)result["payload"]!;
+        Eq(0, ((JsonArray)payload["texts"]!).Count,
+            "blocked window texts never serialized");
+        Eq("(blocked)",
+            JsonUtil.Str((JsonObject)payload["foreground"]!, "title", ""),
+            "blocked window title redacted");
+        True(!payload.ToJsonString().Contains("잔액"),
+            "no blocked text anywhere in payload");
+    }
+
+    private static void ExecutorDisarmBeforeClick()
+    {
+        var state = new FakeState();
+        var desktop = new FakeDesktop();
+        desktop.OnCapture = () => state.Armed = false;
+        var executor = new PlanExecutor(desktop, state);
+        JsonObject report = executor.Run("ADVPILOT 1; TAP 파일; SEE 편집; END");
+        Eq("cancelled", JsonUtil.Str(report, "reason", ""),
+            "disarm during search cancels");
+        True(!desktop.Actions.Any(a => a.StartsWith("click")),
+            "no click after disarm");
     }
 }
