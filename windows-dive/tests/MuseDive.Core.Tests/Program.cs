@@ -62,6 +62,7 @@ internal static class Program
             ("executor: TAP speed + SLIDE EXPECT plan verified", ExecutorTapSlideExpect),
             ("slider finder: Netflix white-on-white handle, progress rejected", SliderNetflixWhite),
             ("executor: SLIDE track-click fallback with EXPECT", ExecutorSlideFallback),
+            ("executor: SLIDE fallback after transient ambiguity, reverse", ExecutorSlideFallbackTransient),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -505,14 +506,19 @@ internal static class Program
         public bool WaitQuiet(int quietMs, int timeoutMs, CancellationToken cancel) => true;
 
         public bool FallbackTrack;   // track line only, no detectable handle
+        public int FallbackTrackDy;  // track row offset from y=500
+        public int AmbiguousFrames = -1;   // >=0: both sliders that many frames, then none
         public void Click(int x, int y, string button, bool doubleClick, int holdMs)
         {
             Actions.Add("click " + button + " " + x + "," + y + (doubleClick ? " double" : ""));
             // Estimated fallback point for anchor (400,500), frame h=800:
-            // scale 0.4, target x = 400 + (-354+150*1.5)*0.4 = 348.
-            if (FallbackTrack && Math.Abs(x - 348) <= 3 && Math.Abs(y - 500) <= 3
-                && !Items.Any(i => i.Text == "1.5x"))
+            // scale 0.4, target x = 400 + (-354+150*1.5)*0.4 = 348 for
+            // 1.5x, 400 + (-354+150*1.0)*0.4 = 318 for 1.0x.
+            if (!FallbackTrack || Math.Abs(y - (500 + FallbackTrackDy)) > 3) return;
+            if (Math.Abs(x - 348) <= 3 && !Items.Any(i => i.Text == "1.5x"))
                 Items.Add(new TextItem("1.5x", 460, 500, 60, 30));
+            if (Math.Abs(x - 318) <= 3 && !Items.Any(i => i.Text == "1.0x"))
+                Items.Add(new TextItem("1.0x", 460, 500, 60, 30));
         }
 
         public void Scroll(int x, int y, int deltaX, int deltaY)
@@ -558,10 +564,13 @@ internal static class Program
             {
                 // White/grey track line left of the 1.0x label at (400,500),
                 // no handle blob: detection must fail, line evidence passes.
-                Fill(288, 498, 340, 501, 245, 245, 245);
-                Fill(340, 498, 378, 501, 110, 110, 110);
+                Fill(288, 498 + FallbackTrackDy, 340, 501 + FallbackTrackDy, 245, 245, 245);
+                Fill(340, 498 + FallbackTrackDy, 378, 501 + FallbackTrackDy, 110, 110, 110);
             }
-            if (HasSlider)
+            bool transient = AmbiguousFrames >= 0;
+            bool ambNow = AmbiguousFrames > 0;
+            if (ambNow) AmbiguousFrames--;
+            if (HasSlider && (!transient || ambNow))
             {
                 int dy = UnstableFrames > 0 ? 30 : 0;
                 if (UnstableFrames > 0) UnstableFrames--;
@@ -569,7 +578,7 @@ internal static class Program
                 Fill(HandleX, 498 + dy, 600, 502 + dy, 110, 110, 110);
                 Fill(HandleX - 9, 491 + dy, HandleX + 9, 509 + dy, 245, 245, 245);
             }
-            if (SecondHandleX >= 0)
+            if (SecondHandleX >= 0 && (!transient || ambNow))
             {
                 Fill(200, 648, SecondHandleX, 652, 220, 40, 40);
                 Fill(SecondHandleX, 648, 600, 652, 110, 110, 110);
@@ -1067,5 +1076,50 @@ internal static class Program
             "no EXPECT, no fallback");
         True(!desktop2.Actions.Any(a => a.StartsWith("click left 348")),
             "nothing clicked without EXPECT");
+    }
+
+    private static void ExecutorSlideFallbackTransient()
+    {
+        // Real-device v0.1.15 failure: 1.5x, SLIDE 0.33 EXPECT 1.0x ended
+        // sliderNotFound and the track-click fallback was never reached.
+        // A transient ambiguous frame must not veto the fallback once
+        // detection has been continuously not-found; EXPECT speed (1.0x),
+        // not fraction, sets the click target (318 at this scale).
+        var desktop = new FakeDesktop
+        {
+            FallbackTrack = true, FallbackTrackDy = 75,
+            SecondHandleX = 400, AmbiguousFrames = 3,
+        };
+        desktop.Items.Add(new TextItem("1.5x", 400, 575, 60, 30, Clickable: true));
+        JsonObject report = new PlanExecutor(desktop, new FakeState()).Run(
+            "ADVPILOT 1; TAP 1.5x; SLIDE 0.33 NEAR 1.5x EXPECT 1.0x; SEE 1.0x; END");
+        Eq("verified", JsonUtil.Str(report, "outcome", ""),
+            "fallback after transient ambiguity: " + report.ToJsonString());
+        True(desktop.Actions.Any(a => a.StartsWith("click left 318,575")),
+            "clicked 1.0x estimated point: " + string.Join(";", desktop.Actions));
+        // Anchor a few px off the track centre: row probe still clicks.
+        var desktop2 = new FakeDesktop
+        {
+            HasSlider = false, FallbackTrack = true, FallbackTrackDy = 6,
+        };
+        desktop2.Items.Add(new TextItem("1.0x", 400, 500, 60, 30, Clickable: true));
+        JsonObject report2 = new PlanExecutor(desktop2, new FakeState()).Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END");
+        Eq("verified", JsonUtil.Str(report2, "outcome", ""),
+            "fallback row probe: " + report2.ToJsonString());
+        True(desktop2.Actions.Any(a => a.StartsWith("click left 348,504")),
+            "clicked probed track row: " + string.Join(";", desktop2.Actions));
+        // No track line at all: fallback reached, guard refuses, and the
+        // result detail carries the line-evidence diagnostic.
+        var desktop3 = new FakeDesktop { HasSlider = false };
+        desktop3.Items.Add(new TextItem("1.0x", 400, 500, 60, 30, Clickable: true));
+        JsonObject report3 = new PlanExecutor(desktop3, new FakeState()).Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; END");
+        True(JsonUtil.Str(report3, "outcome", "") != "verified",
+            "no line, no fallback click");
+        True(report3.ToJsonString().Contains("fallback line evidence"),
+            "diagnostic in detail: " + report3.ToJsonString());
+        True(!desktop3.Actions.Any(a => a.StartsWith("click left 348")),
+            "nothing clicked without line evidence");
     }
 }
