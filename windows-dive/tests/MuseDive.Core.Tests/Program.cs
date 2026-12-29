@@ -60,6 +60,8 @@ internal static class Program
             ("slider finder: clipped seek bar rejected, anchor picks panel slider", SliderSeekBarClipped),
             ("handler: slider retries until track stable", HandlerSliderRetry),
             ("executor: TAP speed + SLIDE EXPECT plan verified", ExecutorTapSlideExpect),
+            ("slider finder: Netflix white-on-white handle, progress rejected", SliderNetflixWhite),
+            ("executor: SLIDE track-click fallback with EXPECT", ExecutorSlideFallback),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -502,8 +504,16 @@ internal static class Program
 
         public bool WaitQuiet(int quietMs, int timeoutMs, CancellationToken cancel) => true;
 
-        public void Click(int x, int y, string button, bool doubleClick, int holdMs) =>
+        public bool FallbackTrack;   // track line only, no detectable handle
+        public void Click(int x, int y, string button, bool doubleClick, int holdMs)
+        {
             Actions.Add("click " + button + " " + x + "," + y + (doubleClick ? " double" : ""));
+            // Estimated fallback point for anchor (400,500), frame h=800:
+            // scale 0.4, target x = 400 + (-354+150*1.5)*0.4 = 348.
+            if (FallbackTrack && Math.Abs(x - 348) <= 3 && Math.Abs(y - 500) <= 3
+                && !Items.Any(i => i.Text == "1.5x"))
+                Items.Add(new TextItem("1.5x", 460, 500, 60, 30));
+        }
 
         public void Scroll(int x, int y, int deltaX, int deltaY)
         {
@@ -544,6 +554,13 @@ internal static class Program
                     }
             }
             Fill(0, 0, w - 1, h - 1, 24, 24, 28);                 // dark menu
+            if (FallbackTrack)
+            {
+                // White/grey track line left of the 1.0x label at (400,500),
+                // no handle blob: detection must fail, line evidence passes.
+                Fill(288, 498, 340, 501, 245, 245, 245);
+                Fill(340, 498, 378, 501, 110, 110, 110);
+            }
             if (HasSlider)
             {
                 int dy = UnstableFrames > 0 ? 30 : 0;
@@ -972,5 +989,83 @@ internal static class Program
         PilotPlan again = PilotPlan.Parse(PilotPlan.Render(plan));
         Eq("1.5x", again.Steps[0].ExpectLabels![0], "expect round trip");
         Eq("1.0x", again.Steps[0].Labels[0], "near round trip");
+    }
+
+    private static void SliderNetflixWhite()
+    {
+        // Real-device geometry, 3840x2160: label 1.0x centre (3324,2090),
+        // track 3045..3270 on the same row, filled WHITE, handle WHITE
+        // circle (white-on-white), unfilled translucent grey over a dark
+        // gradient with bright video patches; seek bar above with thumb.
+        const int w = 3840, h = 2160;
+        var bytes = new byte[w * h * 4];
+        void Fill(int x0, int y0, int x1, int y1, byte r, byte g, byte b)
+        {
+            for (int y = Math.Max(0, y0); y <= Math.Min(h - 1, y1); y++)
+                for (int x = Math.Max(0, x0); x <= Math.Min(w - 1, x1); x++)
+                {
+                    int o = (y * w + x) * 4;
+                    bytes[o] = b; bytes[o + 1] = g; bytes[o + 2] = r; bytes[o + 3] = 255;
+                }
+        }
+        for (int y = 0; y < h; y++)
+        {
+            byte v = (byte)(y > 1900 ? 14 : 30 + (y * 37 % 50));
+            Fill(0, y, w - 1, y, v, v, (byte)(v + 4));
+        }
+        Fill(2900, 2020, 3100, 2060, 230, 220, 200);   // bright video patch
+        Fill(120, 1996, 1900, 2000, 229, 9, 20);       // seek filled
+        Fill(1900, 1996, 3720, 2000, 110, 110, 110);   // seek rest
+        Fill(1890, 1987, 1910, 2009, 245, 245, 245);   // seek thumb
+        void DrawTrack(bool handle)
+        {
+            Fill(3045, 2088, 3120, 2091, 245, 245, 245);   // filled white
+            Fill(3120, 2088, 3270, 2091, 105, 105, 108);   // unfilled grey
+            if (handle)
+                for (int y = 2079; y <= 2101; y++)
+                    for (int x = 3109; x <= 3131; x++)
+                        if ((x - 3120) * (x - 3120) + (y - 2090) * (y - 2090) <= 121)
+                            Fill(x, y, x, y, 245, 245, 245);
+        }
+        DrawTrack(handle: true);
+        var frame = new PixelFrame(bytes, w, h, 0, 0);
+        SliderFinder.Result r = SliderFinder.Find(
+            frame, SliderControl.RegionNear(3324, 2090), (3324, 2090));
+        True(r.Best != null, "white-on-white slider found, candidates=" + r.Candidates);
+        True(Math.Abs(r.Best!.TrackCross - 2090) <= 2, "track row ~ label row, got " + r.Best.TrackCross);
+        True(Math.Abs(r.Best.HandleX - 3120) <= 4,
+            "handle x ~3120, got " + r.Best.HandleX);
+        True(r.Best.TrackStart <= 3055 && r.Best.TrackEnd >= 3260,
+            "track span " + r.Best.TrackStart + ".." + r.Best.TrackEnd);
+        // Same track without the handle circle is a progress bar: refuse.
+        DrawTrack(handle: false);
+        Fill(3109, 2079, 3131, 2087, 14, 14, 18);
+        Fill(3109, 2092, 3131, 2101, 14, 14, 18);
+        Eq(null, SliderFinder.Find(frame, SliderControl.RegionNear(3324, 2090),
+            (3324, 2090)).Best, "handle-less white track rejected");
+    }
+
+    private static void ExecutorSlideFallback()
+    {
+        // Detection finds no handle (track line only); after retries the
+        // estimated track point is clicked once and EXPECT verifies.
+        var desktop = new FakeDesktop { HasSlider = false, FallbackTrack = true };
+        desktop.Items.Add(new TextItem("1.0x", 400, 500, 60, 30, Clickable: true));
+        var executor = new PlanExecutor(desktop, new FakeState());
+        JsonObject report = executor.Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END");
+        Eq("verified", JsonUtil.Str(report, "outcome", ""),
+            "fallback plan verified: " + report.ToJsonString());
+        True(desktop.Actions.Any(a => a.StartsWith("click left 348,500")),
+            "clicked estimated track point: " + string.Join(";", desktop.Actions));
+        // No EXPECT label -> no fallback click at all (unverifiable guess).
+        var desktop2 = new FakeDesktop { HasSlider = false, FallbackTrack = true };
+        desktop2.Items.Add(new TextItem("1.0x", 400, 500, 60, 30, Clickable: true));
+        JsonObject report2 = new PlanExecutor(desktop2, new FakeState()).Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x; END");
+        True(JsonUtil.Str(report2, "outcome", "") != "verified",
+            "no EXPECT, no fallback");
+        True(!desktop2.Actions.Any(a => a.StartsWith("click left 348")),
+            "nothing clicked without EXPECT");
     }
 }

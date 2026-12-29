@@ -129,7 +129,7 @@ public static class SliderFinder
                     var px = Px(along, cross);
                     int n = along - start;
                     var mean = ((int)(sumR / n), (int)(sumG / n), (int)(sumB / n));
-                    cont = Diff(px, prev) <= 22 && Diff(px, mean) <= 44;
+                    cont = Diff(px, prev) <= 30 && Diff(px, mean) <= 60;   // translucent track over video drifts
                     if (cont)
                     {
                         sumR += px.R; sumG += px.G; sumB += px.B; prev = px;
@@ -138,7 +138,7 @@ public static class SliderFinder
                 if (!cont)
                 {
                     int n = along - start;
-                    if (n >= 56)
+                    if (n >= 44)
                         runs.Add(new Run(cross, start, along - 1,
                             ((int)(sumR / n), (int)(sumG / n), (int)(sumB / n))));
                     if (along < a1)
@@ -164,10 +164,10 @@ public static class SliderFinder
                 {
                     if (side < c0 || side >= c1) continue;
                     total++;
-                    if (Diff(Px(along, side), run.Color) > 40) changed++;
+                    if (Diff(Px(along, side), run.Color) > 32) changed++;
                 }
             }
-            return total == 0 || changed >= 0.6 * total;
+            return total == 0 || changed >= 0.5 * total;
         }).ToList();
 
         // Group runs into track bands: adjacent cross lines, overlapping or
@@ -186,10 +186,33 @@ public static class SliderFinder
         var found = new List<Slider>();
         foreach (List<Run> band in bands)
         {
-            int crossLo = band.Min(r => r.Cross), crossHi = band.Max(r => r.Cross);
+            // Core track lines span (nearly) the whole track. Handle-only
+            // lines join the band when the handle shares the filled-track
+            // colour (Netflix white-on-white): their runs cover only the
+            // filled side, so band thickness = handle diameter and the
+            // old >10 rejection threw the whole slider away. Derive
+            // thickness/start/end/colours from the core lines instead.
+            var byCross = band.GroupBy(r => r.Cross)
+                .Select(g => (Cross: g.Key, Runs: g.ToList(),
+                    Span: g.Max(r => r.End) - g.Min(r => r.Start) + 1))
+                .OrderBy(g => g.Cross).ToList();
+            int maxSpan = byCross.Max(g => g.Span);
+            var coreSeed = byCross.OrderByDescending(g => g.Span)
+                .ThenBy(g => Math.Abs(g.Cross - (byCross[0].Cross + byCross[^1].Cross) / 2))
+                .First();
+            int seedIdx = byCross.IndexOf(coreSeed);
+            int loIdx = seedIdx, hiIdx = seedIdx;
+            while (loIdx > 0 && byCross[loIdx - 1].Cross == byCross[loIdx].Cross - 1
+                && byCross[loIdx - 1].Span >= 0.85 * maxSpan) loIdx--;
+            while (hiIdx < byCross.Count - 1
+                && byCross[hiIdx + 1].Cross == byCross[hiIdx].Cross + 1
+                && byCross[hiIdx + 1].Span >= 0.85 * maxSpan) hiIdx++;
+            var coreRuns = byCross.Skip(loIdx).Take(hiIdx - loIdx + 1)
+                .SelectMany(g => g.Runs).ToList();
+            int crossLo = byCross[loIdx].Cross, crossHi = byCross[hiIdx].Cross;
             int thickness = crossHi - crossLo + 1;
-            if (thickness is < 2 or > 10) continue;
-            int start = band.Min(r => r.Start), end = band.Max(r => r.End);
+            if (thickness is < 2 or > 12) continue;
+            int start = coreRuns.Min(r => r.Start), end = coreRuns.Max(r => r.End);
             int length = end - start + 1;
             if (length < 80) continue;
             if (region == null && length > 0.95 * (a1 - a0)) continue;
@@ -206,11 +229,13 @@ public static class SliderFinder
             // The band must be a track, not a slice of a big uniform area:
             // just above/below it (away from the handle zone) the colour
             // must mostly change.
-            var colors = band.Select(r => r.Color).Distinct().ToList();
+            var colors = coreRuns.Where(r => r.End - r.Start + 1 >= 40)
+                .Select(r => r.Color).Distinct().ToList();
+            if (colors.Count == 0) continue;
             if (!Isolated(Px, start, end, crossCentre, thickness, colors, c0, c1))
                 continue;
             (int handleAlong, int handleCross, double handleScore)? handle =
-                FindHandle(Px, start, end, crossCentre, colors, a0, a1, c0, c1);
+                FindHandle(Px, start, end, crossCentre, thickness, colors, a0, a1, c0, c1);
             if (handle == null) continue;
             // Handle parked at an extreme covers the track end: the visible
             // track stops at the handle edge, so extend the end to the
@@ -243,17 +268,17 @@ public static class SliderFinder
             for (int along = start + 8; along <= end - 8; along += 16)
             {
                 total++;
-                if (colors.Min(c => Diff(px(along, side), c)) > 40) changed++;
+                if (colors.Min(c => Diff(px(along, side), c)) > 32) changed++;
             }
         }
-        return total == 0 || changed >= 0.6 * total;
+        return total == 0 || changed >= 0.5 * total;
     }
 
     /// <summary>Compact blob contrasting every track colour, centred on the
     /// track line. Returns its centroid and a 0..40 quality score.</summary>
     private static (int, int, double)? FindHandle(
         Func<int, int, (int R, int G, int B)> px,
-        int start, int end, int crossCentre,
+        int start, int end, int crossCentre, int thickness,
         List<(int R, int G, int B)> colors, int a0, int a1, int c0, int c1)
     {
         int boxA0 = Math.Max(a0, start - 22), boxA1 = Math.Min(a1 - 1, end + 22);
@@ -271,6 +296,12 @@ public static class SliderFinder
             for (int along = start + 10; along <= end - 10; along += 24)
                 bgColors.Add(px(along, side));
         }
+        // Median background, not min over samples: one bright video patch
+        // among the samples used to veto every white handle pixel.
+        (int R, int G, int B)? bgMedian = bgColors.Count == 0 ? null : (
+            bgColors.Select(c => c.R).OrderBy(v => v).ElementAt(bgColors.Count / 2),
+            bgColors.Select(c => c.G).OrderBy(v => v).ElementAt(bgColors.Count / 2),
+            bgColors.Select(c => c.B).OrderBy(v => v).ElementAt(bgColors.Count / 2));
         var mask = new bool[w * h];
         for (int c = 0; c < h; c++)
             for (int a = 0; a < w; a++)
@@ -278,8 +309,7 @@ public static class SliderFinder
                 var pixel = px(boxA0 + a, boxC0 + c);
                 mask[c * w + a] =
                     colors.Min(col => Diff(pixel, col)) > 55
-                    && (bgColors.Count == 0
-                        || bgColors.Min(col => Diff(pixel, col)) > 50);
+                    && (bgMedian == null || Diff(pixel, bgMedian.Value) > 50);
             }
 
         (int, int, double)? best = null;
@@ -325,6 +355,72 @@ public static class SliderFinder
             if (best == null || score > best.Value.Item3)
                 best = (centroidA, centroidC, score);
         }
+        // White-on-white handle (same colour as the filled track) never
+        // enters the contrast mask. It still shows as a column-height
+        // bulge: track-coloured pixels extend well above/below the track
+        // band only where the handle sits.
+        return best ?? FindHandleBulge(px, start, end, crossCentre, thickness,
+            colors, a0, a1, c0, c1);
+    }
+
+    private static (int, int, double)? FindHandleBulge(
+        Func<int, int, (int R, int G, int B)> px,
+        int start, int end, int crossCentre, int thickness,
+        List<(int R, int G, int B)> colors, int a0, int a1, int c0, int c1)
+    {
+        int boxC0 = Math.Max(c0, crossCentre - 28);
+        int boxC1 = Math.Min(c1 - 1, crossCentre + 28);
+        int need = Math.Max(14, thickness + 8);
+        (int, int, double)? best = null;
+        int groupStart = -1;
+        double weightSum = 0, alongSum = 0, crossSum = 0;
+        int peak = 0;
+        void Flush(int groupEnd)
+        {
+            if (groupStart < 0) return;
+            int width = groupEnd - groupStart + 1;
+            if (width is >= 6 and <= 48 && weightSum > 0)
+            {
+                int centroidA = (int)Math.Round(alongSum / weightSum);
+                int centroidC = (int)Math.Round(crossSum / weightSum);
+                if (centroidA >= start - 16 && centroidA <= end + 16
+                    && Math.Abs(centroidC - crossCentre) <= 9)
+                {
+                    double score = Math.Min(peak / 28.0, 1) * 25 + 12;
+                    if (best == null || score > best.Value.Item3)
+                        best = (centroidA, centroidC, score);
+                }
+            }
+            groupStart = -1; weightSum = 0; alongSum = 0; crossSum = 0; peak = 0;
+        }
+        for (int along = Math.Max(a0, start - 22); along <= Math.Min(a1 - 1, end + 22); along++)
+        {
+            // Contiguous track-coloured run containing the track centre.
+            bool TrackColoured(int cross) =>
+                colors.Min(col => Diff(px(along, cross), col)) <= 60;
+            int top = crossCentre, bottom = crossCentre;
+            if (TrackColoured(crossCentre))
+            {
+                while (top > boxC0 && TrackColoured(top - 1)) top--;
+                while (bottom < boxC1 && TrackColoured(bottom + 1)) bottom++;
+            }
+            int height = TrackColoured(crossCentre) ? bottom - top + 1 : 0;
+            bool bulge = height >= need
+                && top <= crossCentre - thickness / 2 - 4
+                && bottom >= crossCentre + thickness / 2 + 4
+                && top > boxC0 && bottom < boxC1;
+            if (bulge)
+            {
+                if (groupStart < 0) groupStart = along;
+                double weight = height - thickness;
+                weightSum += weight;
+                alongSum += weight * along;
+                crossSum += weight * (top + bottom) / 2.0;
+                peak = Math.Max(peak, height);
+            }
+            else Flush(along - 1);
+        }
+        Flush(Math.Min(a1 - 1, end + 22));
         return best;
     }
 }
@@ -360,6 +456,86 @@ public static class SliderControl
         + s.Fraction.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
         + " score=" + s.Score.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
 
+    /// <summary>"1.5x" -> 1.5; anything else -> null.</summary>
+    public static double? SpeedValue(string? label)
+    {
+        if (label == null) return null;
+        string t = label.Trim().TrimEnd('x', 'X');
+        return double.TryParse(t, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double v)
+            && v is > 0 and <= 4 ? v : null;
+    }
+
+    // Measured Netflix geometry (2026-12-30, 3840x2160, Brave fullscreen):
+    // speed label centre (3324,2090); track on the same row left of the
+    // label; clicking (3195,2090) set 1.5x; manual drags put 0.5x at
+    // x=3045 and 2.0x at x=3270 (150px per 1.0 speed). So the click
+    // target for speed v is anchorX + (-354 + 150*v) * scale, scale from
+    // frame height (fullscreen player). Used ONLY as a fallback when
+    // image detection finds nothing, and only with image evidence that a
+    // track line really runs along the estimated row plus a mandatory
+    // EXPECT label verification after the single click. A wrong guess
+    // here clicks the video surface and pauses it, hence the guards.
+    private static Outcome? TrackClickFallback(
+        IDesktop desktop, IAppState state, double fraction,
+        IReadOnlyList<string> expectLabels, (int X, int Y) anchor,
+        int attempts, int candidates)
+    {
+        double? expectValue = expectLabels.Select(SpeedValue)
+            .FirstOrDefault(v => v != null);
+        // Fraction maps onto the measured 0.5..2.0 range; an EXPECT speed
+        // label governs when present (SLIDE 1 EXPECT 1.5x means 1.5x,
+        // not the 2.0x track end).
+        double value = expectValue ?? 0.5 + 1.5 * fraction;
+        PixelFrame frame = desktop.CaptureFrame();
+        double scale = Math.Clamp(frame.Height / 2160.0, 0.4, 1.5);
+        int trackStartX = anchor.X + (int)Math.Round(-279 * scale);
+        int trackEndX = anchor.X + (int)Math.Round(-54 * scale);
+        int targetX = anchor.X + (int)Math.Round((-354 + 150 * value) * scale);
+        int targetY = anchor.Y;
+        int fx = targetX - frame.OriginX, fy = targetY - frame.OriginY;
+        if (fx < 0 || fy < 0 || fx >= frame.Width || fy >= frame.Height)
+            return null;
+        // Line evidence: along the estimated track row, pixels must
+        // contrast the rows just above/below for most of the segment.
+        // No line (panel closed, geometry wrong) -> no click at all.
+        int off = Math.Max(10, (int)Math.Round(16 * scale));
+        int hit = 0, total = 0;
+        for (int x = trackStartX; x <= trackEndX; x += 4)
+        {
+            int lx = x - frame.OriginX;
+            if (lx < 0 || lx >= frame.Width
+                || fy - off < 0 || fy + off >= frame.Height) continue;
+            total++;
+            var on = frame.At(lx, fy);
+            if (Diff(on, frame.At(lx, fy - off)) > 35
+                && Diff(on, frame.At(lx, fy + off)) > 35) hit++;
+        }
+        if (total < 10 || hit < 0.55 * total) return null;
+        desktop.Hover(targetX, targetY, 120);
+        desktop.Click(targetX, targetY, "left", false, 0);
+        desktop.WaitQuiet(120, 700, state.CancelToken);
+        desktop.Hover(targetX, targetY, 60);   // keep controls awake to read
+        Snapshot snap = desktop.Capture();
+        bool verified = expectLabels.Any(label =>
+            ScreenBrief.ExactMatches(snap.Items, label).Count > 0
+            || ScreenBrief.LabelMatches(snap.Items, label).Count > 0);
+        return new Outcome(verified,
+            verified ? "ok" : "sliderFallbackNotVerified",
+            null, null, verified,
+            "detection found no slider; clicked estimated track point ("
+                + targetX + "," + targetY + ") for "
+                + value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                + "x (line evidence " + hit + "/" + total + ")"
+                + (verified ? "; expected label showing"
+                    : "; expected label NOT showing, look before retrying"),
+            attempts, candidates);
+    }
+
+    private static double Diff((int R, int G, int B) a, (int R, int G, int B) b) =>
+        Math.Sqrt((a.R - b.R) * (a.R - b.R) + (a.G - b.G) * (a.G - b.G)
+            + (a.B - b.B) * (a.B - b.B));
+
     public static Outcome Execute(
         IDesktop desktop, IAppState state, double fraction,
         (int X, int Y, int W, int H)? region = null,
@@ -373,7 +549,9 @@ public static class SliderControl
         // until a candidate is stable across two frames, bounded; the
         // anchor is re-hovered meanwhile so auto-hiding player controls
         // (Netflix hides them ~3s after the last mouse move) stay up.
-        long deadline = Environment.TickCount64 + 3000;
+        long startTick = Environment.TickCount64;
+        long deadline = startTick + 3000;
+        bool everAmbiguous = false;
         long lastKeepAlive = Environment.TickCount64;
         int attempts = 0;
         string lastReason = "sliderNotFound";
@@ -390,6 +568,7 @@ public static class SliderControl
             lastCandidates = first.Candidates;
             if (first.Best == null)
             {
+                everAmbiguous |= first.Ambiguous;
                 lastReason = first.Ambiguous ? "sliderAmbiguous" : "sliderNotFound";
                 lastDetail = first.Ambiguous
                     ? first.Candidates + " sliders look alike; narrow with near_label/region"
@@ -432,6 +611,20 @@ public static class SliderControl
                     break;
                 }
             }
+            // Fallback click on the estimated track point: only when
+            // detection keeps finding nothing (never on ambiguity, where
+            // a look-alike could be the seek bar), an anchor and a
+            // mandatory EXPECT verification exist, and ~0.9s of retries
+            // already failed. Line evidence inside decides the click.
+            if (!everAmbiguous && lastReason == "sliderNotFound"
+                && anchor is { } anchorPoint
+                && expectLabels is { Count: > 0 }
+                && Environment.TickCount64 - startTick >= 900
+                && !state.CancelToken.IsCancellationRequested
+                && TrackClickFallback(desktop, state, fraction,
+                    expectLabels, anchorPoint, attempts, lastCandidates)
+                    is { } fallback)
+                return fallback;
             if (Environment.TickCount64 >= deadline
                 || state.CancelToken.IsCancellationRequested)
                 return new Outcome(false, lastReason, lastSeen, null, false,
