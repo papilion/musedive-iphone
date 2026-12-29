@@ -326,7 +326,14 @@ internal sealed class X11Desktop : IDesktop
                 MoveTo(x - 24 + 24 * i / 12, y);
                 Thread.Sleep(12);
             }
-            Thread.Sleep(Math.Clamp(holdMs, 0, 5000));
+            int hold = Math.Clamp(holdMs, 0, 5000);
+            for (int elapsed = 0; elapsed < hold; elapsed += 200)
+            {
+                Thread.Sleep(Math.Min(200, hold - elapsed));
+                if (elapsed + 200 < hold)
+                    MoveTo(x + ((elapsed / 200) % 2 == 0 ? 2 : -2), y);
+            }
+            MoveTo(x, y);
             ClickMarker?.Invoke(x, y);
         }
     }

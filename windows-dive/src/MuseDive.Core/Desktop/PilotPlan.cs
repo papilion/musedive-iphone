@@ -8,7 +8,8 @@ namespace MuseDive.Core;
 /// for the phone parses here unchanged: HOME, OPEN name, TAP exact label,
 /// SEE label, BACK, SCROLL UP|DOWN [UNTIL label], WAIT 0.2-5, TYPE text,
 /// ENTER, HOVER label (cursor dwell, menu stays), SLIDE 0..1 [NEAR label]
-/// (image-detected slider drag, handle verified); up to 16 steps; labels at most 40 characters, | for alternatives.
+/// [EXPECT label] (image-detected slider drag, handle or expected label
+/// verified); up to 16 steps; labels at most 40 characters, | for alternatives.
 /// Windows meanings: HOME = show desktop (Win+D), BACK = Alt+Left,
 /// OPEN = activate window / launch app by name.
 /// </summary>
@@ -30,7 +31,8 @@ public sealed class PilotPlan
         Direction? Direction = null,
         double Seconds = 0,
         string? Text = null,
-        double Fraction = 0)
+        double Fraction = 0,
+        IReadOnlyList<string>? ExpectLabels = null)
     {
         public static Step Of(Verb v) => new(v, Array.Empty<string>());
         public static Step Labelled(Verb v, IReadOnlyList<string> labels) => new(v, labels);
@@ -39,8 +41,9 @@ public sealed class PilotPlan
             new(Verb.Scroll, labels, d);
         public static Step WaitSeconds(double s) => new(Verb.Wait, Array.Empty<string>(), null, s);
         public static Step TypeText(string t) => new(Verb.Type, Array.Empty<string>(), null, 0, t);
-        public static Step SlideTo(double fraction, IReadOnlyList<string> nearLabels) =>
-            new(Verb.Slide, nearLabels, null, 0, null, fraction);
+        public static Step SlideTo(double fraction, IReadOnlyList<string> nearLabels,
+            IReadOnlyList<string>? expectLabels = null) =>
+            new(Verb.Slide, nearLabels, null, 0, null, fraction, expectLabels);
         public bool IsScrollUntil => Verb == Verb.Scroll && Labels.Count > 0;
     }
 
@@ -224,20 +227,45 @@ public sealed class PilotPlan
         return (Keyword(text.Substring(0, gap)), text.Substring(gap).Trim());
     }
 
-    /// <summary>SLIDE 0..1 [NEAR label | alt]: drag the image-detected
-    /// slider handle to that fraction of its track (1 = right/top end).</summary>
+    /// <summary>SLIDE 0..1 [NEAR label | alt] [EXPECT label | alt]: drag
+    /// the image-detected slider handle to that fraction of its track
+    /// (1 = right/top end). EXPECT is the label that must show after
+    /// (e.g. 1.5x) when the panel closes over the slider on release.</summary>
     private static Step SlideStep(Line line)
     {
         (string head, string rest) = SplitWord(line.Argument);
         if (!IsPlainDecimal(head)) throw line.Error(Reason.BadNumber);
         double fraction = double.Parse(head, CultureInfo.InvariantCulture);
         if (fraction < 0 || fraction > 1) throw line.Error(Reason.BadNumber);
-        if (rest.Length == 0)
-            return Step.SlideTo(fraction, Array.Empty<string>());
-        (string near, string labels) = SplitWord(rest);
-        if (near != "near") throw line.Error(Reason.UnexpectedArgument);
-        return Step.SlideTo(fraction,
-            Alternatives(line, labels));
+        var nearLabels = new List<string>();
+        List<string>? expectLabels = null;
+        while (rest.Length > 0)
+        {
+            (string keyword, string tail) = SplitWord(rest);
+            // Labels may contain spaces, so a NEAR/EXPECT section runs to
+            // the next section keyword or the end of the step.
+            int cut = IndexOfKeyword(tail, keyword == "near" ? "expect" : "near");
+            string section = cut >= 0 ? tail.Substring(0, cut).Trim() : tail;
+            rest = cut >= 0 ? tail.Substring(cut).Trim() : "";
+            if (keyword == "near" && nearLabels.Count == 0)
+                nearLabels = Alternatives(line, section);
+            else if (keyword == "expect" && expectLabels == null)
+                expectLabels = Alternatives(line, section);
+            else throw line.Error(Reason.UnexpectedArgument);
+        }
+        return Step.SlideTo(fraction, nearLabels, expectLabels);
+    }
+
+    private static int IndexOfKeyword(string text, string keyword)
+    {
+        for (int i = 0; i + keyword.Length <= text.Length; i++)
+        {
+            if (i > 0 && !char.IsWhiteSpace(text[i - 1])) continue;
+            int end = i + keyword.Length;
+            if (end < text.Length && !char.IsWhiteSpace(text[end])) continue;
+            if (Keyword(text.Substring(i, keyword.Length)) == keyword) return i;
+        }
+        return -1;
     }
 
     private static double Seconds(Line line)
@@ -291,7 +319,9 @@ public sealed class PilotPlan
         Verb.Open or Verb.Tap or Verb.See or Verb.Hover =>
             step.Verb.ToString().ToUpperInvariant() + " " + string.Join(" | ", step.Labels),
         Verb.Slide => "SLIDE " + step.Fraction.ToString("0.###", CultureInfo.InvariantCulture)
-            + (step.Labels.Count == 0 ? "" : " NEAR " + string.Join(" | ", step.Labels)),
+            + (step.Labels.Count == 0 ? "" : " NEAR " + string.Join(" | ", step.Labels))
+            + (step.ExpectLabels is not { Count: > 0 } ? ""
+                : " EXPECT " + string.Join(" | ", step.ExpectLabels)),
         Verb.Scroll => "SCROLL " + step.Direction.ToString()!.ToUpperInvariant()
             + (step.Labels.Count == 0 ? "" : " UNTIL " + string.Join(" | ", step.Labels)),
         Verb.Wait => "WAIT " + step.Seconds.ToString("0.###", CultureInfo.InvariantCulture),

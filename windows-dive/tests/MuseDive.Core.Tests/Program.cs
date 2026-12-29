@@ -57,6 +57,9 @@ internal static class Program
             ("handler: slider drag to right end verified", HandlerSlider),
             ("handler: slider not found presses nothing", HandlerSliderMissing),
             ("executor: HOVER + SLIDE + SEE plan verified", ExecutorHoverSlide),
+            ("slider finder: clipped seek bar rejected, anchor picks panel slider", SliderSeekBarClipped),
+            ("handler: slider retries until track stable", HandlerSliderRetry),
+            ("executor: TAP speed + SLIDE EXPECT plan verified", ExecutorTapSlideExpect),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -516,6 +519,7 @@ internal static class Program
 
         // Synthetic slider: track x 200..600 at y 500, handle starts x 300.
         public bool HasSlider = true;
+        public int UnstableFrames;   // >0: slider drawn 30px lower (panel animating)
         public int HandleX = 300;
         public int SecondHandleX = -1;   // >=0 draws a second slider at y 650
 
@@ -542,9 +546,11 @@ internal static class Program
             Fill(0, 0, w - 1, h - 1, 24, 24, 28);                 // dark menu
             if (HasSlider)
             {
-                Fill(200, 498, HandleX, 502, 220, 40, 40);        // filled track
-                Fill(HandleX, 498, 600, 502, 110, 110, 110);      // unfilled
-                Fill(HandleX - 9, 491, HandleX + 9, 509, 245, 245, 245); // handle
+                int dy = UnstableFrames > 0 ? 30 : 0;
+                if (UnstableFrames > 0) UnstableFrames--;
+                Fill(200, 498 + dy, HandleX, 502 + dy, 220, 40, 40);
+                Fill(HandleX, 498 + dy, 600, 502 + dy, 110, 110, 110);
+                Fill(HandleX - 9, 491 + dy, HandleX + 9, 509 + dy, 245, 245, 245);
             }
             if (SecondHandleX >= 0)
             {
@@ -896,5 +902,75 @@ internal static class Program
         Eq(0.75, again.Steps[1].Fraction, "slide fraction round trip");
         ExpectPlanError("ADVPILOT 1; SLIDE 2; END", PilotPlan.Reason.BadNumber);
         ExpectPlanError("ADVPILOT 1; HOVER; END", PilotPlan.Reason.MissingArgument);
+    }
+
+    private static void SliderSeekBarClipped()
+    {
+        // Netflix-like frame: a seek bar spanning the whole width (clipped
+        // by the search box, thumb showing) plus the small speed slider in
+        // the panel above the 1.0x button at (800,700). The old region
+        // (70px up, rightward) missed the panel; the seek bar must not win.
+        const int w = 1200, h = 800;
+        var bytes = new byte[w * h * 4];
+        void Fill(int x0, int y0, int x1, int y1, byte r, byte g, byte b)
+        {
+            for (int y = Math.Max(0, y0); y <= Math.Min(h - 1, y1); y++)
+                for (int x = Math.Max(0, x0); x <= Math.Min(w - 1, x1); x++)
+                {
+                    int o = (y * w + x) * 4;
+                    bytes[o] = b; bytes[o + 1] = g; bytes[o + 2] = r; bytes[o + 3] = 255;
+                }
+        }
+        Fill(0, 0, w - 1, h - 1, 18, 18, 20);                    // video
+        Fill(40, 618, 500, 622, 229, 9, 20);                     // seek filled
+        Fill(500, 618, 1160, 622, 110, 110, 110);                // seek rest
+        Fill(491, 611, 509, 629, 245, 245, 245);                 // seek thumb
+        Fill(420, 698, 580, 702, 220, 40, 40);                   // speed filled, left of label
+        Fill(580, 698, 740, 702, 110, 110, 110);                 // speed rest
+        Fill(571, 691, 589, 709, 245, 245, 245);                 // speed handle
+        var frame = new PixelFrame(bytes, w, h, 0, 0);
+        SliderFinder.Result r = SliderFinder.Find(
+            frame, SliderControl.RegionNear(800, 700), (800, 700));
+        True(r.Best != null, "panel slider found, not ambiguous: " + r.Candidates);
+        Eq(700, r.Best!.TrackCross, "speed slider row, not seek bar");
+        True(Math.Abs(r.Best.HandleX - 580) <= 2, "speed handle x");
+    }
+
+    private static void HandlerSliderRetry()
+    {
+        // Panel still animating: first frame's track is 30px off, so the
+        // pre-press frame disagrees. v0.1.13 stopped as sliderMoved with
+        // nothing pressed; now it re-searches until stable, then drags.
+        (CommandHandler handler, FakeDesktop desktop) = Handler();
+        desktop.UnstableFrames = 1;
+        JsonObject result = handler.Handle("phone.swipe", new JsonObject
+        {
+            ["slider"] = true, ["fraction"] = 1.0,
+            ["near_x"] = 400, ["near_y"] = 560,
+        });
+        Eq(true, result["ok"]!.GetValue<bool>(),
+            "retry slider ok: " + result.ToJsonString());
+        Eq(600, desktop.HandleX, "handle dragged after stabilising");
+        JsonObject payload = Payload(result);
+        True(payload["slider_attempts"]!.GetValue<int>() >= 2,
+            "attempts reported");
+    }
+
+    private static void ExecutorTapSlideExpect()
+    {
+        var desktop = new FakeDesktop();
+        desktop.Items.Add(new TextItem("1.0x", 300, 460, 60, 30, Clickable: true));
+        desktop.Items.Add(new TextItem("1.5x", 700, 460, 60, 30));
+        var executor = new PlanExecutor(desktop, new FakeState());
+        JsonObject report = executor.Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END");
+        Eq("verified", JsonUtil.Str(report, "outcome", ""),
+            "tap+slide+expect verified: " + report.ToJsonString());
+        Eq(600, desktop.HandleX, "handle at right end");
+        PilotPlan plan = PilotPlan.Parse(
+            "ADVPILOT 1; SLIDE 1 NEAR 1.0x EXPECT 1.5x; END");
+        PilotPlan again = PilotPlan.Parse(PilotPlan.Render(plan));
+        Eq("1.5x", again.Steps[0].ExpectLabels![0], "expect round trip");
+        Eq("1.0x", again.Steps[0].Labels[0], "near round trip");
     }
 }

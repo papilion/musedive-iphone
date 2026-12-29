@@ -424,7 +424,18 @@ internal sealed class WindowsDesktop : IDesktop
             }
         }
         else SetCursorPos(x, y);
-        Thread.Sleep(Math.Clamp(holdMs, 0, 5000));
+        // Dwell with micro-moves: a perfectly parked cursor lets player
+        // controls auto-hide (~3s in Netflix) and the opened panel with
+        // them; ±2px keeps mousemove events flowing without leaving the
+        // element. Ends parked exactly on the point.
+        int hold = Math.Clamp(holdMs, 0, 5000);
+        for (int elapsed = 0; elapsed < hold; elapsed += 200)
+        {
+            Thread.Sleep(Math.Min(200, hold - elapsed));
+            if (elapsed + 200 < hold)
+                SetCursorPos(x + ((elapsed / 200) % 2 == 0 ? 2 : -2), y);
+        }
+        SetCursorPos(x, y);
     }
 
     public void DragSlow(int fromX, int fromY, int toX, int toY)

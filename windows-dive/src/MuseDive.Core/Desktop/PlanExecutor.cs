@@ -21,6 +21,10 @@ public sealed class PlanExecutor
     private long _deadlineMs;
     private bool _unchecked = true;
     private JsonObject? _stepDetail;
+    // Last TAP/HOVER target: a following SLIDE NEAR the same label reuses
+    // these coordinates instead of a fresh text capture. That capture can
+    // take seconds (OCR) while a just-opened player panel auto-hides.
+    private (IReadOnlyList<string> Labels, int X, int Y, long Tick)? _lastPoint;
 
     public PlanExecutor(IDesktop desktop, IAppState state)
     {
@@ -258,6 +262,7 @@ public sealed class PlanExecutor
         Check();   // disarm during the label search must stop the click
         CheckPolicy(PilotPlan.Verb.Tap);
         _desktop.Click(target.X, target.Y, "left", false, 0);
+        _lastPoint = (step.Labels, target.X, target.Y, Environment.TickCount64);
         _stepDetail = new JsonObject
         {
             ["tapped_x"] = target.X,
@@ -274,50 +279,79 @@ public sealed class PlanExecutor
         if (target == null) throw new Stop("labelNotFound");
         Check();   // disarm during the search must stop the move
         CheckPolicy(PilotPlan.Verb.Hover);
-        _desktop.Hover(target.X, target.Y, 700);
+        _desktop.Hover(target.X, target.Y, 900);
+        _lastPoint = (step.Labels, target.X, target.Y, Environment.TickCount64);
         _stepDetail = new JsonObject
         {
             ["hover_x"] = target.X,
             ["hover_y"] = target.Y,
             ["scrolls"] = scrolls,
         };
-        _desktop.WaitQuiet(150, 1500, _state.CancelToken);
+        // Short: a long settle wait lets auto-hiding player controls
+        // (and the panel the hover opened) disappear before the next step.
+        _desktop.WaitQuiet(80, 400, _state.CancelToken);
         _unchecked = true;   // menu is up; a following SEE/TAP checks it
     }
 
     private void Slide(PilotPlan.Step step)
     {
         (int X, int Y, int W, int H)? region = null;
+        (int X, int Y)? anchor = null;
         if (step.Labels.Count > 0)
         {
-            Snapshot s = _desktop.Capture();
-            TextItem? near = FirstMatch(s, step.Labels)
-                ?? step.Labels
-                    .SelectMany(l => ScreenBrief.LabelMatches(s.Items, l))
-                    .FirstOrDefault();
-            if (near == null) throw new Stop("labelNotFound");
-            // Slider usually sits right of or below its label, spanning the
-            // menu width; ambiguity inside the box still refuses to press.
-            region = (near.X - near.W / 2 - 60, near.Y - near.H / 2 - 70,
-                Math.Max(680, near.W + 560), 170);
+            int nearX, nearY;
+            if (_lastPoint is { } cached
+                && Environment.TickCount64 - cached.Tick <= 15000
+                && step.Labels.Any(l => cached.Labels.Contains(l)))
+            {
+                // Just tapped/hovered this label (e.g. TAP 1.0x opened the
+                // speed panel): go straight to image detection before the
+                // panel auto-hides, no seconds-long text capture between.
+                nearX = cached.X;
+                nearY = cached.Y;
+            }
+            else
+            {
+                Snapshot s = _desktop.Capture();
+                TextItem? near = FirstMatch(s, step.Labels)
+                    ?? step.Labels
+                        .SelectMany(l => ScreenBrief.LabelMatches(s.Items, l))
+                        .FirstOrDefault();
+                if (near == null) throw new Stop("labelNotFound");
+                nearX = near.X;
+                nearY = near.Y;
+            }
+            anchor = (nearX, nearY);
+            region = SliderControl.RegionNear(nearX, nearY);
         }
         Check();
         CheckPolicy(PilotPlan.Verb.Slide);
-        SliderControl.Outcome outcome =
-            SliderControl.Execute(_desktop, _state, step.Fraction, region);
+        SliderControl.Outcome outcome = SliderControl.Execute(
+            _desktop, _state, step.Fraction, region, step.ExpectLabels, anchor);
         _stepDetail = new JsonObject
         {
             ["slider_reason"] = outcome.Reason,
             ["slider_detail"] = outcome.Detail,
             ["slider_verified"] = outcome.Verified,
+            ["slider_attempts"] = outcome.Attempts,
+            ["slider_candidates"] = outcome.Candidates,
         };
         if (outcome.Before != null)
         {
             _stepDetail["handle_from"] = outcome.Before.Fraction;
             _stepDetail["handle_to"] = outcome.After?.Fraction;
+            _stepDetail["track"] = new JsonObject
+            {
+                ["x1"] = outcome.Before.StartX, ["y1"] = outcome.Before.StartY,
+                ["x2"] = outcome.Before.EndX, ["y2"] = outcome.Before.EndY,
+                ["handle_x"] = outcome.Before.HandleX,
+                ["handle_y"] = outcome.Before.HandleY,
+                ["vertical"] = outcome.Before.Vertical,
+                ["score"] = outcome.Before.Score,
+            };
         }
         if (!outcome.Ok) throw new Stop(outcome.Reason);
-        _unchecked = false;   // handle position re-detected at the target
+        _unchecked = false;   // handle position (or EXPECT label) verified
     }
 
     private void See(PilotPlan.Step step)

@@ -15,7 +15,7 @@ public static class Commands
     public const string ModelId = "musedive-windows";
     /// <summary>Same server-side gadget family value the Android gadget sends.</summary>
     public const string Platform = "linux";
-    public const string Version = "0.1.13";
+    public const string Version = "0.1.14";
 
     public const string PlanRule =
         "RULE - before anything else: if the job needs 2 or more steps and you know them, "
@@ -154,7 +154,9 @@ public static class Commands
                 ["drag"] = P("boolean", "Drag with the left button held (default true when from/to are given)."),
                 ["slider"] = P("boolean", "Image-detected slider drag mode (default false)."),
                 ["fraction"] = P("number", "With slider: target handle position 0..1 along the track."),
-                ["near_label"] = P("string", "With slider: visible label near the slider; search around it."),
+                ["near_label"] = P("string", "With slider: visible label near the slider; search around it (panel above the label included)."),
+                ["near_x"] = P("number", "With slider: anchor x from the previous read (with near_y); skips a fresh text capture so an opened panel does not auto-hide."),
+                ["near_y"] = P("number", "With slider: anchor y from the previous read (with near_x)."),
                 ["region_x"] = P("number", "With slider: search box left (screen pixels, with region_y/w/h)."),
                 ["region_y"] = P("number", "With slider: search box top."),
                 ["region_w"] = P("number", "With slider: search box width."),
@@ -193,8 +195,9 @@ public static class Commands
             + "is visibly on screen; SCROLL UP UNTIL goes the other way), WAIT 0.2-5, "
             + "TYPE text (printable Unicode, up to 200 characters), ENTER, "
             + "HOVER label (glide + dwell, no click; opens hover menus), "
-            + "SLIDE 0..1 [NEAR label] (image-detected slider drag to that fraction, "
-            + "handle verified; stops without pressing when none/ambiguous). "
+            + "SLIDE 0..1 [NEAR label] [EXPECT label] (image-detected slider drag "
+            + "to that fraction, handle or EXPECT label verified; stops without "
+            + "pressing when none/ambiguous). "
             + "Labels at most "
             + "40 characters; use | for alternate names or labels. Verify the last action "
             + "with SEE (a found SCROLL UNTIL also counts). A plan TAP searches below the "
@@ -245,11 +248,12 @@ public static class Commands
         + "between screens: up to 16 steps, one call. Labels are exact visible text, at "
         + "most 40 characters, `|` for alternatives (Korean and English names both work "
         + "as alternatives).\n"
-        + "- Hover menu then slider, e.g. playback speed to the right end (1.5x): "
-        + "`ADVPILOT 1; HOVER 설정 | Settings; SEE 재생 속도 | Playback speed; "
-        + "TAP 재생 속도 | Playback speed; SLIDE 1 NEAR 재생 속도; SEE 1.5x; END` - "
-        + "adapt labels; SLIDE presses only a detected handle and verifies it, "
-        + "so it never guess-clicks the video (which would pause it).\n"
+        + "- Playback-speed slider to the right end (1.5x), e.g. Netflix: "
+        + "`ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END` - "
+        + "TAP the speed button first (hover alone does not open that panel, and "
+        + "player controls auto-hide); SLIDE reuses the tapped point, presses only "
+        + "a detected handle and verifies it, so it never guess-clicks the video "
+        + "(which would pause it).\n"
         + "- Only open-and-click-one-label? `phone.open` with `then=<exact label>` does it "
         + "in one call (`then_scroll=true` to scroll to it first, `then_see=<label>` to "
         + "verify). Longer than that is a plan.\n"
@@ -288,8 +292,9 @@ public static class Commands
         + "5. **Hover menus:** `phone.tap` with `hover=true` (or plan `HOVER <label>`) "
         + "glides onto the point and dwells without clicking; the menu stays up. "
         + "**Sliders:** `phone.swipe` with `slider=true, fraction=0..1` (or plan "
-        + "`SLIDE 1 NEAR <label>`) finds the track+handle in the image, drags the "
-        + "handle and verifies it; `expect_label=1.5x` verifies a closing menu.\n"
+        + "`SLIDE 1 NEAR <label> EXPECT <label>`) finds the track+handle in the "
+        + "image, drags the handle and verifies it; `expect_label=1.5x` verifies "
+        + "a closing menu. Some panels (Netflix speed) open on TAP, not hover.\n"
         + "6. **Keys and combos:** `phone.key` takes `ctrl+s`, `alt+tab`, `win+d`, `f5`, "
         + "arrows, etc. `phone.home` shows the desktop, `phone.back` is Alt+Left.\n"
         + "7. **Verify:** the last action's texts usually suffice. Request an image only "
