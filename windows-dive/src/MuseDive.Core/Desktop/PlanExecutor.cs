@@ -249,6 +249,7 @@ public sealed class PlanExecutor
                 throw new Stop("confirmRequired");
         TextItem? target = FindWithScrollSearch(step.Labels, out int scrolls);
         if (target == null) throw new Stop("labelNotFound");
+        Check();   // disarm during the label search must stop the click
         CheckPolicy(PilotPlan.Verb.Tap);
         _desktop.Click(target.X, target.Y, "left", false, 0);
         _stepDetail = new JsonObject
@@ -280,6 +281,10 @@ public sealed class PlanExecutor
             captures++;
             last = s;
             firstFg ??= s.Foreground;
+            if (_state.Policy.IsBlocked(s.Foreground))
+                throw new Stop(WindowPolicy.BlockedCode + ":"
+                    + (s.Foreground!.Process.Length > 0
+                        ? s.Foreground.Process : s.Foreground.Title));
             foreach (string label in step.Labels)
                 if (ScreenBrief.ExactMatches(s.Items, label).Count > 0)
                 {
@@ -328,6 +333,7 @@ public sealed class PlanExecutor
             Snapshot s = _desktop.Capture();
             (int x, int y) = ScrollPoint(s);
             int delta = step.Direction == PilotPlan.Direction.Up ? 600 : -600;
+            Check();
             _desktop.Scroll(x, y, 0, delta);
             _desktop.WaitQuiet(120, 1000, _state.CancelToken);
             _unchecked = true;

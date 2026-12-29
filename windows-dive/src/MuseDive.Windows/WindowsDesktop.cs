@@ -102,7 +102,8 @@ internal sealed class WindowsDesktop : IDesktop
         var items = new List<TextItem>();
         bool textlessDocument = false;
         IntPtr fgHwnd = GetForegroundWindow();
-        if (fgHwnd != IntPtr.Zero)
+        bool blocked = _isBlocked(foreground);
+        if (fgHwnd != IntPtr.Zero && !blocked)
         {
             try { items = ReadUiaTree(fgHwnd, foreground, out textlessDocument); }
             catch (Exception) { /* UIA can throw mid-transition; empty texts, said plainly */ }
@@ -112,7 +113,8 @@ internal sealed class WindowsDesktop : IDesktop
         // unless policy blocks it — blocked means no reading at all.
         string? ocrStatus = null;
         long ocrMs = 0;
-        if (foreground != null && ScreenBrief.NeedsOcrFallback(items, textlessDocument))
+        if (blocked) ocrStatus = "ocr_skipped: blocked window";
+        else if (foreground != null && ScreenBrief.NeedsOcrFallback(items, textlessDocument))
         {
             if (_isBlocked(foreground))
             {
@@ -134,6 +136,17 @@ internal sealed class WindowsDesktop : IDesktop
         // new foreground instead of reporting the stale window.
         if (retry && fgHwnd != IntPtr.Zero && GetForegroundWindow() != fgHwnd)
             return Capture(retry: false);
+        // Drifted onto a blocked window on the final pass: drop everything
+        // read from the previous foreground rather than reporting it under
+        // (or mixed with) the blocked window.
+        if (!blocked && fgHwnd != IntPtr.Zero
+            && GetForegroundWindow() != fgHwnd && _isBlocked(Foreground()))
+        {
+            items = new List<TextItem>();
+            foreground = Foreground();
+            windows = TopLevelWindows();
+            ocrStatus = "ocr_skipped: blocked window";
+        }
         watch.Stop();
         return new Snapshot(screen.Width, screen.Height, foreground, windows, items,
             Settled: false, CaptureMs: watch.ElapsedMilliseconds, SettleMs: 0,
@@ -165,7 +178,9 @@ internal sealed class WindowsDesktop : IDesktop
         cache.Add(InvokePattern.Pattern);
         cache.Add(ValuePattern.Pattern);
         cache.Add(TogglePattern.Pattern);
+        cache.Add(TogglePattern.ToggleStateProperty);
         cache.Add(SelectionItemPattern.Pattern);
+        cache.Add(SelectionItemPattern.IsSelectedProperty);
         cache.Add(ScrollPattern.Pattern);
 
         AutomationElementCollection elements;
@@ -212,10 +227,19 @@ internal sealed class WindowsDesktop : IDesktop
                 || type == ControlType.RadioButton || type == ControlType.ComboBox;
             bool editable = type == ControlType.Edit || type == ControlType.Document
                 || (hasValue && type != ControlType.Text);
-            bool isChecked = toggleObj is TogglePattern toggle &&
-                toggle.Cached.ToggleState == ToggleState.On;
-            bool selected = selectionObj is SelectionItemPattern sel &&
-                sel.Cached.IsSelected;
+            bool isChecked = false, selected = false;
+            try
+            {
+                isChecked = toggleObj is TogglePattern toggle &&
+                    toggle.Cached.ToggleState == ToggleState.On;
+            }
+            catch (Exception) { /* state unreadable; keep the row */ }
+            try
+            {
+                selected = selectionObj is SelectionItemPattern sel &&
+                    sel.Cached.IsSelected;
+            }
+            catch (Exception) { /* state unreadable; keep the row */ }
             items.Add(new TextItem(
                 name,
                 (int)Math.Round(r.X + r.Width / 2),
@@ -303,8 +327,35 @@ internal sealed class WindowsDesktop : IDesktop
 
     // ------------------------------------------------------------------ input
 
+    /// <summary>Refuse input whose target point sits on a blocked window,
+    /// even when an allowed window is in front (side-by-side finance/auth
+    /// or MuseDive's own settings toggles).</summary>
+    private void GuardPoint(int x, int y)
+    {
+        IntPtr hwnd = WindowFromPoint(new POINT { X = x, Y = y });
+        if (hwnd == IntPtr.Zero) return;
+        IntPtr root = GetAncestor(hwnd, GaRoot);
+        WindowInfo? info = DescribeWindow(root != IntPtr.Zero ? root : hwnd, false);
+        if (_isBlocked(info))
+            throw new InvalidOperationException(
+                WindowPolicy.BlockedCode + ":"
+                + (info!.Process.Length > 0 ? info.Process : info.Title)
+                + " - input point is on a policy-blocked window");
+    }
+
+    private void GuardForeground()
+    {
+        WindowInfo? fg = Foreground();
+        if (_isBlocked(fg))
+            throw new InvalidOperationException(
+                WindowPolicy.BlockedCode + ":"
+                + (fg!.Process.Length > 0 ? fg.Process : fg.Title)
+                + " - foreground window is policy-blocked");
+    }
+
     public void Click(int x, int y, string button, bool doubleClick, int holdMs)
     {
+        GuardPoint(x, y);
         ClickMarker?.Invoke(x, y);
         SetCursorPos(x, y);
         Thread.Sleep(30);
@@ -326,6 +377,7 @@ internal sealed class WindowsDesktop : IDesktop
 
     public void Scroll(int x, int y, int deltaX, int deltaY)
     {
+        GuardPoint(x, y);
         SetCursorPos(x, y);
         Thread.Sleep(20);
         if (deltaY != 0) SendMouse(MouseEventWheel, deltaY);
@@ -334,6 +386,9 @@ internal sealed class WindowsDesktop : IDesktop
 
     public void Drag(int fromX, int fromY, int toX, int toY)
     {
+        GuardPoint(fromX, fromY);
+        GuardPoint(toX, toY);
+        GuardPoint((fromX + toX) / 2, (fromY + toY) / 2);
         ClickMarker?.Invoke(fromX, fromY);
         SetCursorPos(fromX, fromY);
         Thread.Sleep(40);
@@ -352,6 +407,7 @@ internal sealed class WindowsDesktop : IDesktop
 
     public void TypeText(string text)
     {
+        GuardForeground();
         // KEYEVENTF_UNICODE sends the character itself: Korean, emoji and
         // symbols land without IME composition or layout guessing.
         var inputs = new List<INPUT>();
@@ -376,7 +432,9 @@ internal sealed class WindowsDesktop : IDesktop
         SendInputs(inputs);
     }
 
-    public void Key(string key)
+    public void Key(string key) { GuardForeground(); KeyCore(key); }
+
+    private void KeyCore(string key)
     {
         string[] parts = key.Split('+', StringSplitOptions.RemoveEmptyEntries |
             StringSplitOptions.TrimEntries);
@@ -432,7 +490,8 @@ internal sealed class WindowsDesktop : IDesktop
         _ => throw new ArgumentException("unknown key: " + name),
     };
 
-    public void Home() => Key("win+d");
+    // Home is the escape action: never policy-blocked.
+    public void Home() => KeyCore("win+d");
     public void Back() => Key("alt+left");
 
     // ------------------------------------------------------------------ open app
@@ -563,7 +622,20 @@ internal sealed class WindowsDesktop : IDesktop
         Rectangle screen = SystemInformation.VirtualScreen;
         using var bitmap = new Bitmap(screen.Width, screen.Height);
         using (Graphics g = Graphics.FromImage(bitmap))
+        {
             g.CopyFromScreen(screen.X, screen.Y, 0, 0, screen.Size);
+            // Mask every policy-blocked top-level window, whichever monitor
+            // it is on, before the image is scaled or leaves the PC.
+            foreach (WindowInfo win in TopLevelWindows())
+            {
+                if (!_isBlocked(win)) continue;
+                var area = Rectangle.Intersect(
+                    new Rectangle(win.X - screen.X, win.Y - screen.Y, win.W, win.H),
+                    new Rectangle(0, 0, screen.Width, screen.Height));
+                if (area.Width > 0 && area.Height > 0)
+                    g.FillRectangle(Brushes.Black, area);
+            }
+        }
         const int maxWidth = 1600;
         double scale = screen.Width > maxWidth ? (double)maxWidth / screen.Width : 1.0;
         int imgW = (int)Math.Round(screen.Width * scale);
@@ -576,7 +648,7 @@ internal sealed class WindowsDesktop : IDesktop
         using var parameters = new EncoderParameters(1);
         parameters.Param[0] = new EncoderParameter(
             System.Drawing.Imaging.Encoder.Quality,
-            (long)Math.Clamp(quality, 0.3, 0.85) * 100);
+            (long)Math.Round(Math.Clamp(quality, 0.3, 0.85) * 100));
         using var stream = new MemoryStream();
         output.Save(stream, jpeg, parameters);
         return new ScreenshotResult(stream.ToArray(),
@@ -593,7 +665,10 @@ internal sealed class WindowsDesktop : IDesktop
     private const uint EventSystemForeground = 0x0003, EventObjectFocus = 0x8005,
         EventObjectNameChange = 0x800C, EventObjectValueChange = 0x800E;
     private const uint WineventOutOfContext = 0x0000;
-    private const uint GwOwner = 4;
+    private const uint GwOwner = 4, GaRoot = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
     private const int SwRestore = 9;
 
     private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
@@ -666,6 +741,8 @@ internal sealed class WindowsDesktop : IDesktop
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern bool EnumWindows(
         EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);

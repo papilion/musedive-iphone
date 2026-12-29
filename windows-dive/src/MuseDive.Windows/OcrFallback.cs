@@ -28,12 +28,13 @@ internal static class OcrFallback
     private static bool _engineTried;
     private static readonly object EngineLock = new();
 
-    // Last successful read, keyed by window rect + sampled-pixel hash.
-    // SEE rechecks and repeated phone.screen calls on an unchanged window
-    // reuse it instead of paying a full tiled OCR every capture (the
-    // measured 10.8 s worst case was largely repeat work).
-    private static (Rectangle Rect, long Hash, List<TextItem> Rows,
-        string Status)? _cache;
+    // Per-tile cache keyed by window rect + tile + FULL-pixel hash of the
+    // tile. A sampled hash missed small text edits between sample points
+    // and SEE could succeed on deleted text, so reuse now requires every
+    // pixel of the tile to match. Unchanged tiles (the common SEE-recheck
+    // and typing case) skip OCR; only edited tiles are re-read.
+    private static readonly Dictionary<(Rectangle Rect, Rectangle Tile),
+        (ulong Hash, List<TextItem> Rows, int Lines)> TileCache = new();
     private static readonly object CacheLock = new();
 
     public static (List<TextItem> Rows, string Status) Read(WindowInfo window)
@@ -56,46 +57,99 @@ internal static class OcrFallback
         // tiles run in parallel (own engine each, max 4), tiles are larger
         // with less overlap, scale 2.5x, and an unchanged window reuses the
         // cached rows. Target: full-window OCR under ~3 s, repeat ~0 ms.
+        var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+        Bitmap? shot = null;
+        SemaphoreSlim? gate = null;
         try
         {
-            using var shot = new Bitmap(rect.Width, rect.Height);
+            shot = new Bitmap(rect.Width, rect.Height);
             using (Graphics g = Graphics.FromImage(shot))
                 g.CopyFromScreen(rect.X, rect.Y, 0, 0, rect.Size);
 
-            long hash = SampleHash(shot);
-            lock (CacheLock)
+            List<Rectangle> tiles = Tiles(rect.Width, rect.Height).ToList();
+            var perTile = new (List<TextItem> Rows, int Lines)?[tiles.Count];
+            var hashes = new ulong[tiles.Count];
+            int cachedTiles = 0;
+            var pending = new List<int>();
+            for (int i = 0; i < tiles.Count; i++)
             {
-                if (_cache is { } c && c.Rect == rect && c.Hash == hash)
-                    return (c.Rows, c.Status + ", cached");
+                hashes[i] = FullHash(shot, tiles[i]);
+                lock (CacheLock)
+                {
+                    if (TileCache.TryGetValue((rect, tiles[i]), out var hit)
+                        && hit.Hash == hashes[i])
+                    {
+                        perTile[i] = (hit.Rows, hit.Lines);
+                        cachedTiles++;
+                        continue;
+                    }
+                }
+                pending.Add(i);
             }
 
-            List<Rectangle> tiles = Tiles(rect.Width, rect.Height).ToList();
-            var perTile = new (List<TextItem> Rows, int Lines)[tiles.Count];
-            using var gate = new SemaphoreSlim(4);
-            Task[] tasks = tiles.Select((tile, index) => Task.Run(() =>
+            bool timedOut = false;
+            if (pending.Count > 0)
             {
-                gate.Wait();
-                try { perTile[index] = ReadTile(shot, rect, tile); }
-                finally { gate.Release(); }
-            })).ToArray();
-            if (!Task.WaitAll(tasks, TimeSpan.FromSeconds(8)))
-                return (new List<TextItem>(), "ocr_timeout: exceeded 8000 ms");
+                // OCR workers are CPU-bound; more than the core count only
+                // adds contention (the notebook timeout had 4 tiles at
+                // 2750px each fighting over preprocessing + recognize).
+                int workers = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+                gate = new SemaphoreSlim(workers);
+                Bitmap shared = shot;
+                SemaphoreSlim sharedGate = gate;
+                Task[] tasks = pending.Select(index => Task.Run(() =>
+                {
+                    sharedGate.Wait();
+                    try
+                    {
+                        (List<TextItem> rows, int lines) =
+                            ReadTile(shared, rect, tiles[index]);
+                        perTile[index] = (rows, lines);
+                        lock (CacheLock)
+                        {
+                            if (TileCache.Count > 64) TileCache.Clear();
+                            TileCache[(rect, tiles[index])] =
+                                (hashes[index], rows, lines);
+                        }
+                    }
+                    finally { sharedGate.Release(); }
+                })).ToArray();
+                // Soft budget: return completed tiles as ocr_partial
+                // instead of discarding everything at 8 s. Workers keep
+                // running into the tile cache for the next capture; the
+                // bitmap/gate are disposed only when they finish, never
+                // under a live worker.
+                timedOut = !Task.WaitAll(tasks, TimeSpan.FromSeconds(8));
+                if (timedOut)
+                {
+                    Bitmap keepShot = shot; SemaphoreSlim keepGate = gate;
+                    shot = null; gate = null;
+                    _ = Task.WhenAll(tasks).ContinueWith(_ =>
+                    {
+                        keepShot.Dispose(); keepGate.Dispose();
+                    }, TaskScheduler.Default);
+                }
+            }
 
             var rows = new List<TextItem>();
-            int lines = 0;
-            foreach ((List<TextItem> tileRows, int tileLines) in perTile)
+            int lines = 0, doneTiles = 0;
+            foreach ((List<TextItem> Rows, int Lines)? tile in perTile)
             {
-                lines += tileLines;
-                foreach (TextItem row in tileRows)
+                if (tile is not { } done) continue;
+                doneTiles++;
+                lines += done.Lines;
+                foreach (TextItem row in done.Rows)
                 {
                     AddRow(rows, row);
                     if (rows.Count >= 400) break;
                 }
             }
-            string status = "ocr_ok: " + lines + " lines, " + rows.Count
-                + " rows, tiles=" + tiles.Count + ", lang="
+            totalWatch.Stop();
+            string status = (timedOut ? "ocr_partial: " : "ocr_ok: ")
+                + lines + " lines, " + rows.Count + " rows, tiles="
+                + doneTiles + "/" + tiles.Count + ", cached=" + cachedTiles
+                + ", ms=" + totalWatch.ElapsedMilliseconds + ", lang="
                 + engine.RecognizerLanguage.LanguageTag;
-            lock (CacheLock) _cache = (rect, hash, rows, status);
             return (rows, status);
         }
         catch (Exception e)
@@ -104,6 +158,11 @@ internal static class OcrFallback
                 ? agg.InnerException : e;
             return (new List<TextItem>(),
                 "ocr_error: " + inner.GetType().Name + ": " + inner.Message);
+        }
+        finally
+        {
+            shot?.Dispose();
+            gate?.Dispose();
         }
     }
 
@@ -150,28 +209,29 @@ internal static class OcrFallback
         return (rows, result.Lines.Count);
     }
 
-    /// <summary>Cheap change detector: FNV over a sampled pixel grid.</summary>
-    private static long SampleHash(Bitmap shot)
+    /// <summary>Full-pixel FNV-1a over one tile (8 bytes per step).
+    /// Every pixel counts: a one-word edit anywhere in the tile changes
+    /// the hash, so cached rows can never outlive the text they came
+    /// from. A 1100x1100 tile hashes in a few ms.</summary>
+    private static ulong FullHash(Bitmap shot, Rectangle tile)
     {
-        var area = new Rectangle(0, 0, shot.Width, shot.Height);
-        BitmapData data = shot.LockBits(area, ImageLockMode.ReadOnly,
+        BitmapData data = shot.LockBits(tile, ImageLockMode.ReadOnly,
             PixelFormat.Format32bppArgb);
         try
         {
-            int stride = data.Stride;
-            var buffer = new byte[stride * shot.Height];
-            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
-            long hash = unchecked((long)1469598103934665603UL);
-            int stepY = Math.Max(1, shot.Height / 64);
-            int stepX = Math.Max(1, shot.Width / 64);
-            for (int y = 0; y < shot.Height; y += stepY)
-                for (int x = 0; x < shot.Width; x += stepX)
-                {
-                    int i = y * stride + x * 4;
-                    hash = unchecked((hash ^ buffer[i]) * 1099511628211L);
-                    hash = unchecked((hash ^ buffer[i + 1]) * 1099511628211L);
-                    hash = unchecked((hash ^ buffer[i + 2]) * 1099511628211L);
-                }
+            ulong hash = 14695981039346656037UL;
+            const ulong prime = 1099511628211UL;
+            int rowBytes = tile.Width * 4;
+            var buffer = new byte[rowBytes];
+            for (int y = 0; y < tile.Height; y++)
+            {
+                Marshal.Copy(data.Scan0 + y * data.Stride, buffer, 0, rowBytes);
+                int i = 0;
+                for (; i + 8 <= rowBytes; i += 8)
+                    hash = unchecked((hash ^ BitConverter.ToUInt64(buffer, i)) * prime);
+                for (; i < rowBytes; i++)
+                    hash = unchecked((hash ^ buffer[i]) * prime);
+            }
             return hash;
         }
         finally { shot.UnlockBits(data); }
@@ -181,8 +241,8 @@ internal static class OcrFallback
     private static IEnumerable<Rectangle> Tiles(int width, int height)
     {
         int tileW = Math.Min(width, 1100), tileH = Math.Min(height, 1100);
-        int stepX = Math.Max(1, (int)(tileW * 0.88));
-        int stepY = Math.Max(1, (int)(tileH * 0.88));
+        int stepX = Math.Max(1, (int)(tileW * 0.92));
+        int stepY = Math.Max(1, (int)(tileH * 0.92));
         for (int y = 0; ; y += stepY)
         {
             int top = Math.Min(y, height - tileH);
@@ -265,22 +325,35 @@ internal static class OcrFallback
             PixelFormat.Format32bppArgb);
         try
         {
-            int stride = data.Stride;
-            var buffer = new byte[stride * source.Height];
-            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
-            long sum = 0;
-            for (int i = 0; i < buffer.Length; i += 4)
-                sum += (buffer[i] * 29 + buffer[i + 1] * 150 + buffer[i + 2] * 77) >> 8;
-            bool dark = sum / (buffer.Length / 4) < 128;
-            for (int i = 0; i < buffer.Length; i += 4)
+            int rowBytes = source.Width * 4;
+            var buffer = new byte[rowBytes];
+            // Dark-window detection from a strided sample of rows.
+            long sum = 0; long samples = 0;
+            for (int y = 0; y < source.Height; y += 16)
             {
-                int lum = (buffer[i] * 29 + buffer[i + 1] * 150 + buffer[i + 2] * 77) >> 8;
-                if (dark) lum = 255 - lum;
-                byte v = lum < 170 ? (byte)0 : (byte)255;
-                buffer[i] = buffer[i + 1] = buffer[i + 2] = v;
-                buffer[i + 3] = 255;
+                Marshal.Copy(data.Scan0 + y * data.Stride, buffer, 0, rowBytes);
+                for (int i = 0; i < rowBytes; i += 16)
+                {
+                    sum += (buffer[i] * 29 + buffer[i + 1] * 150
+                        + buffer[i + 2] * 77) >> 8;
+                    samples++;
+                }
             }
-            Marshal.Copy(buffer, 0, data.Scan0, buffer.Length);
+            bool dark = samples > 0 && sum / samples < 128;
+            for (int y = 0; y < source.Height; y++)
+            {
+                Marshal.Copy(data.Scan0 + y * data.Stride, buffer, 0, rowBytes);
+                for (int i = 0; i < rowBytes; i += 4)
+                {
+                    int lum = (buffer[i] * 29 + buffer[i + 1] * 150
+                        + buffer[i + 2] * 77) >> 8;
+                    if (dark) lum = 255 - lum;
+                    byte v = lum < 170 ? (byte)0 : (byte)255;
+                    buffer[i] = buffer[i + 1] = buffer[i + 2] = v;
+                    buffer[i + 3] = 255;
+                }
+                Marshal.Copy(buffer, 0, data.Scan0 + y * data.Stride, rowBytes);
+            }
             return source;
         }
         finally { source.UnlockBits(data); }
@@ -290,7 +363,7 @@ internal static class OcrFallback
     {
         var output = new Bitmap(width, height);
         using Graphics g = Graphics.FromImage(output);
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
         g.DrawImage(source, 0, 0, width, height);
         return output;
     }

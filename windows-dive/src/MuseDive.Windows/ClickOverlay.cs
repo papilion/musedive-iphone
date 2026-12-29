@@ -11,6 +11,12 @@ namespace MuseDive.Windows;
 internal sealed class ClickOverlay : Form
 {
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 16 };
+    // Captured where the overlay is constructed (the UI thread). Before
+    // the handle exists InvokeRequired is false on worker threads, so
+    // first show must go through this context or the handle (and timer)
+    // would be created on a worker.
+    private readonly SynchronizationContext? _uiContext =
+        SynchronizationContext.Current;
     private int _x, _y;
     private long _startedMs;
 
@@ -51,6 +57,12 @@ internal sealed class ClickOverlay : Form
 
     public void ShowAt(int x, int y)
     {
+        if (!IsHandleCreated && _uiContext != null
+            && SynchronizationContext.Current != _uiContext)
+        {
+            _uiContext.Post(_ => ShowAt(x, y), null);
+            return;
+        }
         if (InvokeRequired)
         {
             BeginInvoke(() => ShowAt(x, y));
