@@ -210,6 +210,12 @@ public sealed class PlanExecutor
             case PilotPlan.Verb.Scroll:
                 Scroll(step);
                 break;
+            case PilotPlan.Verb.Hover:
+                Hover(step);
+                break;
+            case PilotPlan.Verb.Slide:
+                Slide(step);
+                break;
         }
     }
 
@@ -260,6 +266,58 @@ public sealed class PlanExecutor
         };
         _desktop.WaitQuiet(120, 1200, _state.CancelToken);
         _unchecked = true;
+    }
+
+    private void Hover(PilotPlan.Step step)
+    {
+        TextItem? target = FindWithScrollSearch(step.Labels, out int scrolls);
+        if (target == null) throw new Stop("labelNotFound");
+        Check();   // disarm during the search must stop the move
+        CheckPolicy(PilotPlan.Verb.Hover);
+        _desktop.Hover(target.X, target.Y, 700);
+        _stepDetail = new JsonObject
+        {
+            ["hover_x"] = target.X,
+            ["hover_y"] = target.Y,
+            ["scrolls"] = scrolls,
+        };
+        _desktop.WaitQuiet(150, 1500, _state.CancelToken);
+        _unchecked = true;   // menu is up; a following SEE/TAP checks it
+    }
+
+    private void Slide(PilotPlan.Step step)
+    {
+        (int X, int Y, int W, int H)? region = null;
+        if (step.Labels.Count > 0)
+        {
+            Snapshot s = _desktop.Capture();
+            TextItem? near = FirstMatch(s, step.Labels)
+                ?? step.Labels
+                    .SelectMany(l => ScreenBrief.LabelMatches(s.Items, l))
+                    .FirstOrDefault();
+            if (near == null) throw new Stop("labelNotFound");
+            // Slider usually sits right of or below its label, spanning the
+            // menu width; ambiguity inside the box still refuses to press.
+            region = (near.X - near.W / 2 - 60, near.Y - near.H / 2 - 70,
+                Math.Max(680, near.W + 560), 170);
+        }
+        Check();
+        CheckPolicy(PilotPlan.Verb.Slide);
+        SliderControl.Outcome outcome =
+            SliderControl.Execute(_desktop, _state, step.Fraction, region);
+        _stepDetail = new JsonObject
+        {
+            ["slider_reason"] = outcome.Reason,
+            ["slider_detail"] = outcome.Detail,
+            ["slider_verified"] = outcome.Verified,
+        };
+        if (outcome.Before != null)
+        {
+            _stepDetail["handle_from"] = outcome.Before.Fraction;
+            _stepDetail["handle_to"] = outcome.After?.Fraction;
+        }
+        if (!outcome.Ok) throw new Stop(outcome.Reason);
+        _unchecked = false;   // handle position re-detected at the target
     }
 
     private void See(PilotPlan.Step step)

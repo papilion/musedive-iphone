@@ -63,6 +63,20 @@ public interface IDesktop
     /// <summary>Press at from, glide to to, release (left button).</summary>
     void Drag(int fromX, int fromY, int toX, int toY);
 
+    /// <summary>Glide the cursor to a point with no buttons and dwell there,
+    /// so hover menus/tooltips appear and stay. Cursor is left in place.</summary>
+    void Hover(int x, int y, int holdMs);
+
+    /// <summary>Slider drag: press, hold briefly, move slowly along the
+    /// straight line to the target, hold, release. Slower and steadier
+    /// than Drag so a small handle is not thrown off.</summary>
+    void DragSlow(int fromX, int fromY, int toX, int toY);
+
+    /// <summary>Raw BGRA frame of the whole virtual screen for image-based
+    /// detection (sliders). Policy-blocked windows are masked black, the
+    /// same as Screenshot. Never leaves the PC.</summary>
+    PixelFrame CaptureFrame();
+
     /// <summary>Type Unicode text directly (Korean included), no IME composition.</summary>
     void TypeText(string text);
 

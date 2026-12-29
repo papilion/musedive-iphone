@@ -315,6 +315,81 @@ internal sealed class X11Desktop : IDesktop
         }
     }
 
+    public void Hover(int x, int y, int holdMs)
+    {
+        lock (_lock)
+        {
+            // Glide in from the left in steps so hover menus arm on the
+            // mouse-move events; leave the cursor parked on the point.
+            for (int i = 0; i <= 12; i++)
+            {
+                MoveTo(x - 24 + 24 * i / 12, y);
+                Thread.Sleep(12);
+            }
+            Thread.Sleep(Math.Clamp(holdMs, 0, 5000));
+            ClickMarker?.Invoke(x, y);
+        }
+    }
+
+    public void DragSlow(int fromX, int fromY, int toX, int toY)
+    {
+        lock (_lock)
+        {
+            MoveTo(fromX, fromY);
+            Thread.Sleep(120);
+            XTestFakeButtonEvent(Dpy, 1, true, 0); XFlush(Dpy);
+            Thread.Sleep(90);
+            for (int i = 1; i <= 24; i++)
+            {
+                double t = i / 24.0;
+                double eased = t * t * (3 - 2 * t);
+                MoveTo(fromX + (int)Math.Round((toX - fromX) * eased),
+                    fromY + (int)Math.Round((toY - fromY) * eased));
+                Thread.Sleep(16);
+            }
+            Thread.Sleep(120);
+            XTestFakeButtonEvent(Dpy, 1, false, 0); XFlush(Dpy);
+            ClickMarker?.Invoke(toX, toY);
+        }
+    }
+
+    public PixelFrame CaptureFrame()
+    {
+        lock (_lock)
+        {
+            int s = XDefaultScreen(Dpy);
+            int w = XDisplayWidth(Dpy, s), h = XDisplayHeight(Dpy, s);
+            IntPtr imgPtr = XGetImage(Dpy, Root, 0, 0, (uint)w, (uint)h,
+                ulong.MaxValue, 2);   // ZPixmap
+            if (imgPtr == IntPtr.Zero)
+                throw new InvalidOperationException("프레임 캡처 실패");
+            try
+            {
+                var img = Marshal.PtrToStructure<XImage>(imgPtr);
+                int bpp = img.bits_per_pixel / 8;
+                var bytes = new byte[w * h * 4];
+                var raw = new byte[img.bytes_per_line * h];
+                Marshal.Copy(img.data, raw, 0, raw.Length);
+                Parallel.For(0, h, y =>
+                {
+                    int src = y * img.bytes_per_line;
+                    int dst = y * w * 4;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int o = src + x * bpp;
+                        bytes[dst] = raw[o];
+                        bytes[dst + 1] = raw[o + 1];
+                        bytes[dst + 2] = raw[o + 2];
+                        bytes[dst + 3] = 255;
+                        dst += 4;
+                    }
+                });
+                return new PixelFrame(bytes, w, h, 0, 0);
+            }
+            finally { XDestroyImage(imgPtr); }
+        }
+    }
+
     private void FakeKey(uint keycode, bool press)
     {
         XTestFakeKeyEvent(Dpy, keycode, press, 0);

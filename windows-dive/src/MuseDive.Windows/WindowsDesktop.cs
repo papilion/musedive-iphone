@@ -405,6 +405,89 @@ internal sealed class WindowsDesktop : IDesktop
         ClickMarker?.Invoke(toX, toY);
     }
 
+    public void Hover(int x, int y, int holdMs)
+    {
+        GuardPoint(x, y);
+        ClickMarker?.Invoke(x, y);
+        // Glide, not teleport: hover menus/tooltips key off mouse-move
+        // events and some only arm after the cursor crosses into the
+        // element. No buttons; the cursor is left parked on the point so
+        // the menu stays up for the next command.
+        if (GetCursorPos(out POINT from))
+        {
+            const int steps = 12;
+            for (int i = 1; i <= steps; i++)
+            {
+                SetCursorPos(from.X + (x - from.X) * i / steps,
+                    from.Y + (y - from.Y) * i / steps);
+                Thread.Sleep(12);
+            }
+        }
+        else SetCursorPos(x, y);
+        Thread.Sleep(Math.Clamp(holdMs, 0, 5000));
+    }
+
+    public void DragSlow(int fromX, int fromY, int toX, int toY)
+    {
+        GuardPoint(fromX, fromY);
+        GuardPoint(toX, toY);
+        GuardPoint((fromX + toX) / 2, (fromY + toY) / 2);
+        ClickMarker?.Invoke(fromX, fromY);
+        SetCursorPos(fromX, fromY);
+        Thread.Sleep(120);
+        SendMouse(MouseEventLeftDown, 0);
+        Thread.Sleep(90);   // let the app grab the handle before moving
+        const int steps = 24;
+        for (int i = 1; i <= steps; i++)
+        {
+            // Ease in/out along the straight track line; no vertical drift
+            // off the track, which is what throws small handles.
+            double t = (double)i / steps;
+            double eased = t * t * (3 - 2 * t);
+            SetCursorPos(
+                fromX + (int)Math.Round((toX - fromX) * eased),
+                fromY + (int)Math.Round((toY - fromY) * eased));
+            Thread.Sleep(16);
+        }
+        Thread.Sleep(120);   // settle at the target before release
+        SendMouse(MouseEventLeftUp, 0);
+        ClickMarker?.Invoke(toX, toY);
+    }
+
+    public PixelFrame CaptureFrame()
+    {
+        Rectangle screen = SystemInformation.VirtualScreen;
+        using var bitmap = new Bitmap(screen.Width, screen.Height);
+        using (Graphics g = Graphics.FromImage(bitmap))
+        {
+            g.CopyFromScreen(screen.X, screen.Y, 0, 0, screen.Size);
+            // Same masking as Screenshot: blocked windows are black in the
+            // detection frame too, so a slider inside one is never found.
+            foreach (WindowInfo win in TopLevelWindows())
+            {
+                if (!_isBlocked(win)) continue;
+                var area = Rectangle.Intersect(
+                    new Rectangle(win.X - screen.X, win.Y - screen.Y, win.W, win.H),
+                    new Rectangle(0, 0, screen.Width, screen.Height));
+                if (area.Width > 0 && area.Height > 0)
+                    g.FillRectangle(Brushes.Black, area);
+            }
+        }
+        var area2 = new Rectangle(0, 0, screen.Width, screen.Height);
+        BitmapData data = bitmap.LockBits(area2, ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        try
+        {
+            var bytes = new byte[screen.Width * screen.Height * 4];
+            for (int y = 0; y < screen.Height; y++)
+                Marshal.Copy(data.Scan0 + y * data.Stride,
+                    bytes, y * screen.Width * 4, screen.Width * 4);
+            return new PixelFrame(bytes, screen.Width, screen.Height,
+                screen.X, screen.Y);
+        }
+        finally { bitmap.UnlockBits(data); }
+    }
+
     public void TypeText(string text)
     {
         GuardForeground();
@@ -762,6 +845,7 @@ internal sealed class WindowsDesktop : IDesktop
     private static extern bool AttachThreadInput(uint attach, uint attachTo, bool fAttach);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, INPUT[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
