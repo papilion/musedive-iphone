@@ -48,6 +48,10 @@ public sealed class CommandHandler
             "phone.home" => Simple(p, "phone.home", () => _desktop.Home()),
             "phone.back" => Simple(p, "phone.back", () => _desktop.Back()),
             "phone.run" => Run(p),
+            // Aliases, not registered (12-name gadget parity): the registered
+            // shapes are phone.tap hover=true and phone.swipe slider=true.
+            "phone.hover" => Hover(p),
+            "phone.slider" => Slider(p),
             _ => Error("unknown command: " + command),
         };
         watch.Stop();
@@ -316,6 +320,16 @@ public sealed class CommandHandler
         {
             return Error("phone.tap needs x,y or label");
         }
+        if (Bool(p, "hover", false))
+        {
+            int hoverMs = Math.Clamp(Int(p, "hover_ms", 700), 100, 5000);
+            var hoverFields = new JsonObject
+            {
+                ["hover_x"] = x, ["hover_y"] = y, ["hover_ms"] = hoverMs,
+            };
+            return ActionResult("phone.tap", p,
+                () => _desktop.Hover(x, y, hoverMs), hoverFields, Num(p, "wait_s"));
+        }
         string button = JsonUtil.Str(p, "button", "left").ToLowerInvariant();
         if (button is not ("left" or "right" or "middle"))
             return Error("button must be left, right or middle");
@@ -385,6 +399,7 @@ public sealed class CommandHandler
 
     private JsonObject Swipe(JsonObject p)
     {
+        if (Bool(p, "slider", false)) return Slider(p);
         string? direction = JsonUtil.GetString(p, "direction");
         if (!string.IsNullOrEmpty(direction))
         {
@@ -409,6 +424,75 @@ public sealed class CommandHandler
                 () => _desktop.Drag((int)fx, (int)fy, (int)tx, (int)ty));
         }
         return Error("phone.swipe needs direction or from_x/from_y/to_x/to_y");
+    }
+
+    private JsonObject Hover(JsonObject p)
+    {
+        var q = new JsonObject();
+        foreach (KeyValuePair<string, JsonNode?> kv in p)
+            q[kv.Key] = kv.Value?.DeepClone();
+        q["hover"] = true;
+        return Tap(q);
+    }
+
+    /// <summary>phone.swipe slider=true: image-detected slider drag to
+    /// fraction (0..1) of the track, handle verified after. Optional
+    /// near_label / region_* narrows the search; expect_label (e.g. "1.5x")
+    /// verifies when the menu closes over the slider. No detection or an
+    /// ambiguous pair means no input at all.</summary>
+    private JsonObject Slider(JsonObject p)
+    {
+        bool full = WantsFull(p);
+        if (PolicyRefusal("phone.swipe") is string code) return Blocked(code, full);
+        if (Num(p, "fraction") is not double fraction || fraction < 0 || fraction > 1)
+            return Error("phone.swipe slider=true needs fraction 0..1");
+        (int X, int Y, int W, int H)? region = null;
+        string? nearLabel = JsonUtil.GetString(p, "near_label");
+        if (!string.IsNullOrEmpty(nearLabel))
+        {
+            Snapshot s = _desktop.Capture();
+            List<TextItem> matches = ScreenBrief.LabelMatches(s.Items, nearLabel);
+            int index = Int(p, "index", 0);
+            if (matches.Count == 0 || index < 0 || index >= matches.Count)
+                return Error("label not found: " + nearLabel,
+                    ScreenPayload(s, full, s.Settled));
+            TextItem near = matches[index];
+            region = (near.X - near.W / 2 - 60, near.Y - near.H / 2 - 70,
+                Math.Max(680, near.W + 560), 170);
+        }
+        else if (Num(p, "region_x") is double rx && Num(p, "region_y") is double ry
+            && Num(p, "region_w") is double rw && Num(p, "region_h") is double rh)
+        {
+            region = ((int)rx, (int)ry, (int)rw, (int)rh);
+        }
+        string? expect = JsonUtil.GetString(p, "expect_label");
+        var fields = new JsonObject();
+        SliderControl.Outcome? outcome = null;
+        JsonObject result = ActionResult("phone.swipe", p, () =>
+        {
+            outcome = SliderControl.Execute(_desktop, _state, fraction, region,
+                string.IsNullOrEmpty(expect) ? null : new[] { expect });
+            fields["slider_verified"] = outcome.Verified;
+            fields["slider_reason"] = outcome.Reason;
+            fields["slider_detail"] = outcome.Detail;
+            if (outcome.Before != null)
+            {
+                fields["handle_from"] = outcome.Before.Fraction;
+                fields["track"] = new JsonObject
+                {
+                    ["x1"] = outcome.Before.StartX, ["y1"] = outcome.Before.StartY,
+                    ["x2"] = outcome.Before.EndX, ["y2"] = outcome.Before.EndY,
+                    ["vertical"] = outcome.Before.Vertical,
+                    ["score"] = outcome.Before.Score,
+                };
+            }
+            if (outcome.After != null)
+                fields["handle_to"] = outcome.After.Fraction;
+        }, fields);
+        if (outcome is { Ok: false } && result["payload"] is JsonObject payload)
+            return Error(outcome.Reason + ": " + outcome.Detail,
+                (JsonObject)payload.DeepClone());
+        return result;
     }
 
     private JsonObject Open(JsonObject p)

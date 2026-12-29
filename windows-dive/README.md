@@ -1,4 +1,4 @@
-# MuseDive Windows v0.1.12
+# MuseDive Windows v0.1.13
 
 이 Windows PC를 Muse 가젯으로 만들어, Muse가 화면을 읽고 마우스·키보드로
 조작할 수 있게 하는 앱입니다. Android판 MuseDive와 같은 명령 12개
@@ -84,7 +84,15 @@ ADVPILOT 1; OPEN 메모장 | Notepad; TAP 파일 | File; SEE 저장 | Save; END
 Windows 의미: `HOME`=바탕화면 보기(Win+D), `BACK`=Alt+Left,
 `OPEN`=실행 중 창 활성화 또는 시작 메뉴 앱 실행, `TAP`=정확한 라벨 클릭
 (아래쪽에 있으면 스크롤해서 찾음), `SCROLL UNTIL`=라벨이 보일 때까지
-휠 스크롤.
+휠 스크롤, `HOVER`=라벨 위로 커서를 활공시켜 머무름(클릭 없음, 호버
+메뉴가 열린 채 유지), `SLIDE 0..1 [NEAR 라벨]`=이미지에서 슬라이더
+트랙·핸들을 찾아 그 비율 지점(1=오른쪽 끝, 예: 재생 속도 1.5배속)으로
+핸들을 드래그하고 핸들 위치를 재탐지해 검증. 단일 명령으로는
+`phone.tap hover=true`, `phone.swipe slider=true fraction=1 near_label=재생 속도
+expect_label=1.5x` 형태입니다. 슬라이더를 못 찾거나 비슷한 후보가 둘이면
+아무것도 누르지 않고 멈춥니다(영상 화면을 추정 클릭하면 일시정지되므로).
+누르기 직전 새 프레임으로 핸들 위치를 다시 확인하고, 드래그 후 핸들
+재탐지 또는 기대 라벨로 검증합니다.
 
 ## 속도 설계
 

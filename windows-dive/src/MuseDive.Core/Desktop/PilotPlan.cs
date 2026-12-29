@@ -7,7 +7,8 @@ namespace MuseDive.Core;
 /// phone/PilotPlan.java — same grammar, same reason codes, so a plan written
 /// for the phone parses here unchanged: HOME, OPEN name, TAP exact label,
 /// SEE label, BACK, SCROLL UP|DOWN [UNTIL label], WAIT 0.2-5, TYPE text,
-/// ENTER; up to 16 steps; labels at most 40 characters, | for alternatives.
+/// ENTER, HOVER label (cursor dwell, menu stays), SLIDE 0..1 [NEAR label]
+/// (image-detected slider drag, handle verified); up to 16 steps; labels at most 40 characters, | for alternatives.
 /// Windows meanings: HOME = show desktop (Win+D), BACK = Alt+Left,
 /// OPEN = activate window / launch app by name.
 /// </summary>
@@ -21,14 +22,15 @@ public sealed class PilotPlan
     public const double MaxWaitSeconds = 5.0;
 
     public enum Direction { Down, Up }
-    public enum Verb { Home, Open, Tap, See, Back, Scroll, Wait, Type, Enter }
+    public enum Verb { Home, Open, Tap, See, Back, Scroll, Wait, Type, Enter, Hover, Slide }
 
     public sealed record Step(
         Verb Verb,
         IReadOnlyList<string> Labels,
         Direction? Direction = null,
         double Seconds = 0,
-        string? Text = null)
+        string? Text = null,
+        double Fraction = 0)
     {
         public static Step Of(Verb v) => new(v, Array.Empty<string>());
         public static Step Labelled(Verb v, IReadOnlyList<string> labels) => new(v, labels);
@@ -37,6 +39,8 @@ public sealed class PilotPlan
             new(Verb.Scroll, labels, d);
         public static Step WaitSeconds(double s) => new(Verb.Wait, Array.Empty<string>(), null, s);
         public static Step TypeText(string t) => new(Verb.Type, Array.Empty<string>(), null, 0, t);
+        public static Step SlideTo(double fraction, IReadOnlyList<string> nearLabels) =>
+            new(Verb.Slide, nearLabels, null, 0, null, fraction);
         public bool IsScrollUntil => Verb == Verb.Scroll && Labels.Count > 0;
     }
 
@@ -164,7 +168,10 @@ public sealed class PilotPlan
             case Verb.Open:
             case Verb.Tap:
             case Verb.See:
+            case Verb.Hover:
                 return Step.Labelled(verb.Value, Alternatives(line, line.Argument));
+            case Verb.Slide:
+                return SlideStep(line);
             case Verb.Scroll:
                 return ScrollStep(line);
             case Verb.Wait:
@@ -217,6 +224,22 @@ public sealed class PilotPlan
         return (Keyword(text.Substring(0, gap)), text.Substring(gap).Trim());
     }
 
+    /// <summary>SLIDE 0..1 [NEAR label | alt]: drag the image-detected
+    /// slider handle to that fraction of its track (1 = right/top end).</summary>
+    private static Step SlideStep(Line line)
+    {
+        (string head, string rest) = SplitWord(line.Argument);
+        if (!IsPlainDecimal(head)) throw line.Error(Reason.BadNumber);
+        double fraction = double.Parse(head, CultureInfo.InvariantCulture);
+        if (fraction < 0 || fraction > 1) throw line.Error(Reason.BadNumber);
+        if (rest.Length == 0)
+            return Step.SlideTo(fraction, Array.Empty<string>());
+        (string near, string labels) = SplitWord(rest);
+        if (near != "near") throw line.Error(Reason.UnexpectedArgument);
+        return Step.SlideTo(fraction,
+            Alternatives(line, labels));
+    }
+
     private static double Seconds(Line line)
     {
         if (line.Argument.Length == 0) throw line.Error(Reason.MissingArgument);
@@ -265,8 +288,10 @@ public sealed class PilotPlan
 
     private static string CanonicalLine(Step step) => step.Verb switch
     {
-        Verb.Open or Verb.Tap or Verb.See =>
+        Verb.Open or Verb.Tap or Verb.See or Verb.Hover =>
             step.Verb.ToString().ToUpperInvariant() + " " + string.Join(" | ", step.Labels),
+        Verb.Slide => "SLIDE " + step.Fraction.ToString("0.###", CultureInfo.InvariantCulture)
+            + (step.Labels.Count == 0 ? "" : " NEAR " + string.Join(" | ", step.Labels)),
         Verb.Scroll => "SCROLL " + step.Direction.ToString()!.ToUpperInvariant()
             + (step.Labels.Count == 0 ? "" : " UNTIL " + string.Join(" | ", step.Labels)),
         Verb.Wait => "WAIT " + step.Seconds.ToString("0.###", CultureInfo.InvariantCulture),

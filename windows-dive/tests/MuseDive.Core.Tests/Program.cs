@@ -51,6 +51,12 @@ internal static class Program
             ("handler: health + guide answer while disarmed shape", HandlerHealthGuide),
             ("handler: blocked final snapshot texts stripped", HandlerBlockedSnapshot),
             ("executor: disarm during tap search stops click", ExecutorDisarmBeforeClick),
+            ("slider finder: track+handle, progress bar rejected", SliderFind),
+            ("slider finder: two alike ambiguous, region narrows", SliderAmbiguous),
+            ("handler: hover glides without clicking", HandlerHover),
+            ("handler: slider drag to right end verified", HandlerSlider),
+            ("handler: slider not found presses nothing", HandlerSliderMissing),
+            ("executor: HOVER + SLIDE + SEE plan verified", ExecutorHoverSlide),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -505,6 +511,50 @@ internal static class Program
         public void Drag(int fromX, int fromY, int toX, int toY) =>
             Actions.Add("drag " + fromX + "," + fromY + "->" + toX + "," + toY);
 
+        public void Hover(int x, int y, int holdMs) =>
+            Actions.Add("hover " + x + "," + y + " " + holdMs);
+
+        // Synthetic slider: track x 200..600 at y 500, handle starts x 300.
+        public bool HasSlider = true;
+        public int HandleX = 300;
+        public int SecondHandleX = -1;   // >=0 draws a second slider at y 650
+
+        public void DragSlow(int fromX, int fromY, int toX, int toY)
+        {
+            Actions.Add("dragslow " + fromX + "," + fromY + "->" + toX + "," + toY);
+            if (Math.Abs(fromY - 500) <= 6 && Math.Abs(fromX - HandleX) <= 8)
+                HandleX = Math.Clamp(toX, 200, 600);
+        }
+
+        public PixelFrame CaptureFrame()
+        {
+            const int w = 1000, h = 800;
+            var bytes = new byte[w * h * 4];
+            void Fill(int x0, int y0, int x1, int y1, byte r, byte g, byte b)
+            {
+                for (int y = Math.Max(0, y0); y <= Math.Min(h - 1, y1); y++)
+                    for (int x = Math.Max(0, x0); x <= Math.Min(w - 1, x1); x++)
+                    {
+                        int o = (y * w + x) * 4;
+                        bytes[o] = b; bytes[o + 1] = g; bytes[o + 2] = r; bytes[o + 3] = 255;
+                    }
+            }
+            Fill(0, 0, w - 1, h - 1, 24, 24, 28);                 // dark menu
+            if (HasSlider)
+            {
+                Fill(200, 498, HandleX, 502, 220, 40, 40);        // filled track
+                Fill(HandleX, 498, 600, 502, 110, 110, 110);      // unfilled
+                Fill(HandleX - 9, 491, HandleX + 9, 509, 245, 245, 245); // handle
+            }
+            if (SecondHandleX >= 0)
+            {
+                Fill(200, 648, SecondHandleX, 652, 220, 40, 40);
+                Fill(SecondHandleX, 648, 600, 652, 110, 110, 110);
+                Fill(SecondHandleX - 9, 641, SecondHandleX + 9, 659, 245, 245, 245);
+            }
+            return new PixelFrame(bytes, w, h, 0, 0);
+        }
+
         public void TypeText(string text)
         {
             Actions.Add("type");
@@ -752,5 +802,99 @@ internal static class Program
             "disarm during search cancels");
         True(!desktop.Actions.Any(a => a.StartsWith("click")),
             "no click after disarm");
+    }
+
+    // ------------------------------------------------------------------ hover/slider
+
+    private static void SliderFind()
+    {
+        var desktop = new FakeDesktop();
+        SliderFinder.Result r = SliderFinder.Find(desktop.CaptureFrame());
+        True(r.Best != null, "slider found");
+        Eq(200, r.Best!.TrackStart, "track start");
+        Eq(600, r.Best.TrackEnd, "track end");
+        Eq(500, r.Best.TrackCross, "track row");
+        True(Math.Abs(r.Best.HandleX - 300) <= 2, "handle at 300, got " + r.Best.HandleX);
+        True(Math.Abs(r.Best.Fraction - 0.25) < 0.02, "fraction 0.25");
+        // Progress bar: same track, no handle blob -> rejected, no guessing.
+        desktop.HasSlider = false;
+        Eq(null, SliderFinder.Find(desktop.CaptureFrame()).Best, "bare frame: none");
+    }
+
+    private static void SliderAmbiguous()
+    {
+        var desktop = new FakeDesktop { SecondHandleX = 400 };
+        SliderFinder.Result r = SliderFinder.Find(desktop.CaptureFrame());
+        True(r.Ambiguous && r.Best == null, "two alike sliders ambiguous");
+        SliderFinder.Result narrowed = SliderFinder.Find(
+            desktop.CaptureFrame(), (100, 430, 700, 140));
+        True(narrowed.Best != null && narrowed.Best.TrackCross == 500,
+            "region narrows to the first slider");
+    }
+
+    private static void HandlerHover()
+    {
+        (CommandHandler handler, FakeDesktop desktop) = Handler();
+        JsonObject result = handler.Handle("phone.tap", new JsonObject
+        {
+            ["label"] = "파일", ["hover"] = true, ["hover_ms"] = 900,
+        });
+        Eq(true, result["ok"]!.GetValue<bool>(), "hover ok");
+        True(desktop.Actions.Contains("hover 40,20 900"), "hovered label centre");
+        True(!desktop.Actions.Any(a => a.StartsWith("click")), "hover never clicks");
+    }
+
+    private static void HandlerSlider()
+    {
+        (CommandHandler handler, FakeDesktop desktop) = Handler();
+        JsonObject result = handler.Handle("phone.swipe", new JsonObject
+        {
+            ["slider"] = true, ["fraction"] = 1.0,
+        });
+        Eq(true, result["ok"]!.GetValue<bool>(),
+            "slider ok: " + result.ToJsonString());
+        Eq(600, desktop.HandleX, "handle dragged to right end");
+        JsonObject payload = Payload(result);
+        Eq(true, payload["slider_verified"]!.GetValue<bool>(), "handle verified");
+        True(desktop.Actions.Any(a => a.StartsWith("hover 300,500")),
+            "hovered the handle before pressing");
+        True(desktop.Actions.Any(a => a.StartsWith("dragslow 300,500->600,500")),
+            "dragged along the track line");
+        True(!desktop.Actions.Any(a => a.StartsWith("click")),
+            "no click that could pause playback");
+    }
+
+    private static void HandlerSliderMissing()
+    {
+        (CommandHandler handler, FakeDesktop desktop) = Handler();
+        desktop.HasSlider = false;
+        JsonObject result = handler.Handle("phone.swipe", new JsonObject
+        {
+            ["slider"] = true, ["fraction"] = 1.0,
+        });
+        Eq(false, result["ok"]!.GetValue<bool>(), "missing slider refused");
+        True(JsonUtil.Str(result, "error", "").Contains("sliderNotFound"),
+            "reason reported");
+        Eq(0, desktop.Actions.Count, "nothing pressed on a guess");
+    }
+
+    private static void ExecutorHoverSlide()
+    {
+        var desktop = new FakeDesktop();
+        desktop.Items.Add(new TextItem("재생 속도", 300, 460, 120, 30, Clickable: true));
+        desktop.Items.Add(new TextItem("1.5x", 700, 460, 60, 30));
+        var executor = new PlanExecutor(desktop, new FakeState());
+        JsonObject report = executor.Run(
+            "ADVPILOT 1; HOVER 재생 속도; SLIDE 1 NEAR 재생 속도; SEE 1.5x; END");
+        Eq("verified", JsonUtil.Str(report, "outcome", ""),
+            "hover+slide plan verified: " + report.ToJsonString());
+        Eq(600, desktop.HandleX, "handle at right end");
+        // Parser/render round trip for the new verbs.
+        PilotPlan plan = PilotPlan.Parse(
+            "ADVPILOT 1; HOVER 설정 | Settings; SLIDE 0.75; END");
+        PilotPlan again = PilotPlan.Parse(PilotPlan.Render(plan));
+        Eq(0.75, again.Steps[1].Fraction, "slide fraction round trip");
+        ExpectPlanError("ADVPILOT 1; SLIDE 2; END", PilotPlan.Reason.BadNumber);
+        ExpectPlanError("ADVPILOT 1; HOVER; END", PilotPlan.Reason.MissingArgument);
     }
 }

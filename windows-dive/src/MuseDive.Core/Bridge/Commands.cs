@@ -15,7 +15,7 @@ public static class Commands
     public const string ModelId = "musedive-windows";
     /// <summary>Same server-side gadget family value the Android gadget sends.</summary>
     public const string Platform = "linux";
-    public const string Version = "0.1.12";
+    public const string Version = "0.1.13";
 
     public const string PlanRule =
         "RULE - before anything else: if the job needs 2 or more steps and you know them, "
@@ -87,7 +87,10 @@ public static class Commands
         m["phone.tap"] = Cmd(SingleStep
             + "Click a screen-pixel point (x, y) or a visible-text label (exact first, then "
             + "partial; index picks among matches). button=right for context menus, "
-            + "double=true for double-click, long_press_ms to hold." + result,
+            + "double=true for double-click, long_press_ms to hold. hover=true glides "
+            + "the cursor onto the point/label and dwells (hover_ms, default 700) "
+            + "WITHOUT clicking, so hover menus/tooltips appear and stay up; the "
+            + "returned texts show the opened menu." + result,
             new JsonObject(),
             new JsonObject
             {
@@ -98,6 +101,8 @@ public static class Commands
                 ["button"] = P("string", "left (default), right or middle."),
                 ["double"] = P("boolean", "Double-click instead of single click (default false)."),
                 ["long_press_ms"] = P("integer", "Hold duration in ms (100..2000)."),
+                ["hover"] = P("boolean", "Hover instead of click: glide onto x,y/label and dwell, no buttons (default false)."),
+                ["hover_ms"] = P("integer", "Hover dwell in ms (100..5000, default 700)."),
                 ["wait_s"] = P("number", "Fixed delay in seconds (0.1-5); omit to wait until the screen settles (recommended)."),
                 ["detail"] = DetailParam(),
             }, 45000);
@@ -130,7 +135,14 @@ public static class Commands
         m["phone.swipe"] = Cmd(SingleStep
             + "Scroll with the mouse wheel by direction, or drag from (from_x, from_y) to "
             + "(to_x, to_y) with drag=true (plain from/to without drag also drags, as a "
-            + "swipe). direction=down scrolls content down (wheel down)." + result,
+            + "swipe). direction=down scrolls content down (wheel down). "
+            + "slider=true + fraction=0..1 drags an image-detected slider handle "
+            + "(track+handle found in the screenshot, e.g. playback-speed or volume) "
+            + "to that fraction of its track (1 = right end = fastest/loudest) and "
+            + "verifies the handle afterwards; near_label or region_* narrows the "
+            + "search, expect_label (e.g. 1.5x) verifies when the menu closes. "
+            + "Nothing is pressed when no slider or two alike are found - never "
+            + "guess-drag a video surface, a missed press pauses playback." + result,
             new JsonObject(),
             new JsonObject
             {
@@ -140,6 +152,14 @@ public static class Commands
                 ["to_x"] = P("number", "End x in screen pixels."),
                 ["to_y"] = P("number", "End y in screen pixels."),
                 ["drag"] = P("boolean", "Drag with the left button held (default true when from/to are given)."),
+                ["slider"] = P("boolean", "Image-detected slider drag mode (default false)."),
+                ["fraction"] = P("number", "With slider: target handle position 0..1 along the track."),
+                ["near_label"] = P("string", "With slider: visible label near the slider; search around it."),
+                ["region_x"] = P("number", "With slider: search box left (screen pixels, with region_y/w/h)."),
+                ["region_y"] = P("number", "With slider: search box top."),
+                ["region_w"] = P("number", "With slider: search box width."),
+                ["region_h"] = P("number", "With slider: search box height."),
+                ["expect_label"] = P("string", "With slider: label that must show after (e.g. 1.5x)."),
                 ["detail"] = DetailParam(),
             }, 30000);
         m["phone.open"] = Cmd(SingleStep
@@ -171,7 +191,11 @@ public static class Commands
             + "label only, SEE label, BACK (Alt+Left), SCROLL UP or DOWN, SCROLL UNTIL "
             + "label (wheel-scrolls on the PC, up to 10 screenfuls, until that exact label "
             + "is visibly on screen; SCROLL UP UNTIL goes the other way), WAIT 0.2-5, "
-            + "TYPE text (printable Unicode, up to 200 characters), ENTER. Labels at most "
+            + "TYPE text (printable Unicode, up to 200 characters), ENTER, "
+            + "HOVER label (glide + dwell, no click; opens hover menus), "
+            + "SLIDE 0..1 [NEAR label] (image-detected slider drag to that fraction, "
+            + "handle verified; stops without pressing when none/ambiguous). "
+            + "Labels at most "
             + "40 characters; use | for alternate names or labels. Verify the last action "
             + "with SEE (a found SCROLL UNTIL also counts). A plan TAP searches below the "
             + "fold by itself. A TAP on a pay/delete/send label stops the plan with "
@@ -221,6 +245,11 @@ public static class Commands
         + "between screens: up to 16 steps, one call. Labels are exact visible text, at "
         + "most 40 characters, `|` for alternatives (Korean and English names both work "
         + "as alternatives).\n"
+        + "- Hover menu then slider, e.g. playback speed to the right end (1.5x): "
+        + "`ADVPILOT 1; HOVER 설정 | Settings; SEE 재생 속도 | Playback speed; "
+        + "TAP 재생 속도 | Playback speed; SLIDE 1 NEAR 재생 속도; SEE 1.5x; END` - "
+        + "adapt labels; SLIDE presses only a detected handle and verifies it, "
+        + "so it never guess-clicks the video (which would pause it).\n"
         + "- Only open-and-click-one-label? `phone.open` with `then=<exact label>` does it "
         + "in one call (`then_scroll=true` to scroll to it first, `then_see=<label>` to "
         + "verify). Longer than that is a plan.\n"
@@ -256,9 +285,14 @@ public static class Commands
         + "first if the image was downscaled).\n"
         + "4. **Type any language:** `phone.type` with a label or x,y plus `enter=true` "
         + "is click + type + Enter in one call. Korean is typed directly, no IME needed.\n"
-        + "5. **Keys and combos:** `phone.key` takes `ctrl+s`, `alt+tab`, `win+d`, `f5`, "
+        + "5. **Hover menus:** `phone.tap` with `hover=true` (or plan `HOVER <label>`) "
+        + "glides onto the point and dwells without clicking; the menu stays up. "
+        + "**Sliders:** `phone.swipe` with `slider=true, fraction=0..1` (or plan "
+        + "`SLIDE 1 NEAR <label>`) finds the track+handle in the image, drags the "
+        + "handle and verifies it; `expect_label=1.5x` verifies a closing menu.\n"
+        + "6. **Keys and combos:** `phone.key` takes `ctrl+s`, `alt+tab`, `win+d`, `f5`, "
         + "arrows, etc. `phone.home` shows the desktop, `phone.back` is Alt+Left.\n"
-        + "6. **Verify:** the last action's texts usually suffice. Request an image only "
+        + "7. **Verify:** the last action's texts usually suffice. Request an image only "
         + "when you need icons or images.\n\n"
         + "## Fast use (read this first)\n"
         + "- **The plan rule at the top is the whole game.**\n"
