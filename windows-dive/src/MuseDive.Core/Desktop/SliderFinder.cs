@@ -49,12 +49,29 @@ public static class SliderFinder
     /// <param name="region">Screen-pixel search box, or null for the whole frame.
     /// An explicit region also lifts the full-width-track rejection (a slider
     /// may legitimately fill a narrow menu the caller pointed at).</param>
-    public static Result Find(PixelFrame frame, (int X, int Y, int W, int H)? region = null)
+    public static Result Find(PixelFrame frame, (int X, int Y, int W, int H)? region = null,
+        (int X, int Y)? anchor = null)
     {
         var all = new List<Slider>();
         all.AddRange(FindAxis(frame, region, vertical: false));
         all.AddRange(FindAxis(frame, region, vertical: true));
-        all.Sort((a, b) => b.Score.CompareTo(a.Score));
+        // With an anchor (the NEAR label, e.g. a "1.0x" speed button), a
+        // candidate whose track sits by the anchor outranks a longer
+        // look-alike elsewhere in the box (seek bar, video content).
+        double Rank(Slider s)
+        {
+            if (anchor is not { } a) return s.Score;
+            int cx = Math.Clamp(a.X, Math.Min(s.StartX, s.EndX), Math.Max(s.StartX, s.EndX));
+            int cy = Math.Clamp(a.Y, Math.Min(s.StartY, s.EndY), Math.Max(s.StartY, s.EndY));
+            // Vertical distance weighs more: the wanted track sits on or
+            // near the label's row (Netflix speed track is left of the
+            // 1.0x label at the same y), while the seek bar runs parallel
+            // a row above and must not outrank it.
+            double dx = a.X - cx, dy = 2.5 * (a.Y - cy);
+            double dist = Math.Sqrt(dx * dx + dy * dy);
+            return Math.Max(1, s.Score - Math.Min(55, dist / 6.0));
+        }
+        all.Sort((a, b) => Rank(b).CompareTo(Rank(a)));
         var kept = new List<Slider>();
         foreach (Slider s in all)
         {
@@ -65,7 +82,7 @@ public static class SliderFinder
             if (!dup) kept.Add(s);
         }
         if (kept.Count == 0) return new Result(null, false, 0);
-        bool ambiguous = kept.Count > 1 && kept[1].Score >= 0.88 * kept[0].Score;
+        bool ambiguous = kept.Count > 1 && Rank(kept[1]) >= 0.88 * Rank(kept[0]);
         return new Result(ambiguous ? null : kept[0], ambiguous, kept.Count);
     }
 
@@ -176,6 +193,15 @@ public static class SliderFinder
             int length = end - start + 1;
             if (length < 80) continue;
             if (region == null && length > 0.95 * (a1 - a0)) continue;
+            // A track touching BOTH edges of the search box is a longer bar
+            // clipped by the box (video seek/progress bar), not the menu
+            // slider the caller pointed at; pressing its "handle" seeks.
+            if (region != null && start <= a0 + 2 && end >= a1 - 3) continue;
+            // One segment of a clipped long bar (filled or unfilled half
+            // of a seek bar, thumb at the join) touches one box edge and
+            // spans most of the box; a menu slider inside the box does not.
+            if (region != null && (start <= a0 + 2 || end >= a1 - 3)
+                && length > 0.7 * (a1 - a0)) continue;
             int crossCentre = (crossLo + crossHi) / 2;
             // The band must be a track, not a slice of a big uniform area:
             // just above/below it (away from the handle zone) the colour
@@ -315,49 +341,117 @@ public static class SliderControl
 {
     public sealed record Outcome(
         bool Ok, string Reason, SliderFinder.Slider? Before,
-        SliderFinder.Slider? After, bool Verified, string Detail);
+        SliderFinder.Slider? After, bool Verified, string Detail,
+        int Attempts = 1, int Candidates = 0);
+
+    /// <summary>Search box around a NEAR label (e.g. a "1.0x" speed
+    /// button). Real-device Netflix: the speed track sits LEFT of the
+    /// label on the same row (manual drag there changed 2.0x/1.2x/1.5x);
+    /// other panels open above the button. So the box reaches far left
+    /// on the label's row, moderately up, and a little right/below.
+    /// The old box (70px up, extending right) missed the track entirely
+    /// and the detector latched onto moving video content instead.</summary>
+    public static (int X, int Y, int W, int H) RegionNear(int x, int y) =>
+        (x - 700, y - 220, 1100, 310);
+
+    private static string Describe(SliderFinder.Slider s) =>
+        "track (" + s.StartX + "," + s.StartY + ")-(" + s.EndX + "," + s.EndY
+        + ") handle (" + s.HandleX + "," + s.HandleY + ") frac="
+        + s.Fraction.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+        + " score=" + s.Score.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
 
     public static Outcome Execute(
         IDesktop desktop, IAppState state, double fraction,
         (int X, int Y, int W, int H)? region = null,
-        IReadOnlyList<string>? expectLabels = null)
+        IReadOnlyList<string>? expectLabels = null,
+        (int X, int Y)? anchor = null)
     {
         fraction = Math.Clamp(fraction, 0, 1);
-        SliderFinder.Result first = SliderFinder.Find(desktop.CaptureFrame(), region);
-        if (first.Best == null)
-            return new Outcome(false,
-                first.Ambiguous ? "sliderAmbiguous" : "sliderNotFound",
-                null, null, false,
-                first.Ambiguous
+        // A popup panel animates open and video content moves: the first
+        // candidate may vanish or shift before the press. That used to end
+        // the step as sliderMoved with nothing pressed. Now re-search
+        // until a candidate is stable across two frames, bounded; the
+        // anchor is re-hovered meanwhile so auto-hiding player controls
+        // (Netflix hides them ~3s after the last mouse move) stay up.
+        long deadline = Environment.TickCount64 + 3000;
+        long lastKeepAlive = Environment.TickCount64;
+        int attempts = 0;
+        string lastReason = "sliderNotFound";
+        string lastDetail = "no track+handle found; nothing was pressed";
+        SliderFinder.Slider? lastSeen = null;
+        int lastCandidates = 0;
+        SliderFinder.Slider? now = null;
+        (int X, int Y, int W, int H) nearTrack = default;
+        while (true)
+        {
+            attempts++;
+            SliderFinder.Result first =
+                SliderFinder.Find(desktop.CaptureFrame(), region, anchor);
+            lastCandidates = first.Candidates;
+            if (first.Best == null)
+            {
+                lastReason = first.Ambiguous ? "sliderAmbiguous" : "sliderNotFound";
+                lastDetail = first.Ambiguous
                     ? first.Candidates + " sliders look alike; narrow with near_label/region"
-                    : "no track+handle found; nothing was pressed");
-        SliderFinder.Slider slider = first.Best;
-
-        // Fresh frame immediately before pressing: a stale handle position
-        // is how a seek/speed drag lands on the video and pauses it.
-        var nearTrack = (
-            Math.Min(slider.StartX, slider.EndX) - 30,
-            Math.Min(slider.StartY, slider.EndY) - 40,
-            Math.Abs(slider.EndX - slider.StartX) + 60,
-            Math.Abs(slider.EndY - slider.StartY) + 80);
-        SliderFinder.Result fresh = SliderFinder.Find(desktop.CaptureFrame(), nearTrack);
-        if (fresh.Best == null)
-            return new Outcome(false, "sliderMoved", slider, null, false,
-                "slider vanished or changed before the press; nothing was pressed");
-        SliderFinder.Slider now = fresh.Best;
-        if (now.Vertical != slider.Vertical
-            || Math.Abs(now.TrackCross - slider.TrackCross) > 6
-            || Math.Abs(now.TrackStart - slider.TrackStart) > 10
-            || Math.Abs(now.TrackEnd - slider.TrackEnd) > 10)
-            return new Outcome(false, "sliderMoved", slider, now, false,
-                "track moved between frames; nothing was pressed");
+                    : "no track+handle found; nothing was pressed";
+            }
+            else
+            {
+                SliderFinder.Slider slider = first.Best;
+                lastSeen = slider;
+                // Fresh frame immediately before pressing: a stale handle
+                // position is how a seek/speed drag lands on the video
+                // and pauses it.
+                nearTrack = (
+                    Math.Min(slider.StartX, slider.EndX) - 30,
+                    Math.Min(slider.StartY, slider.EndY) - 40,
+                    Math.Abs(slider.EndX - slider.StartX) + 60,
+                    Math.Abs(slider.EndY - slider.StartY) + 80);
+                SliderFinder.Result fresh =
+                    SliderFinder.Find(desktop.CaptureFrame(), nearTrack, anchor);
+                if (fresh.Best == null)
+                {
+                    lastReason = "sliderMoved";
+                    lastDetail = "candidate vanished before the press: "
+                        + Describe(slider) + "; nothing was pressed";
+                }
+                else if (fresh.Best.Vertical != slider.Vertical
+                    || Math.Abs(fresh.Best.TrackCross - slider.TrackCross) > 6
+                    || Math.Abs(fresh.Best.TrackStart - slider.TrackStart) > 10
+                    || Math.Abs(fresh.Best.TrackEnd - slider.TrackEnd) > 10)
+                {
+                    lastReason = "sliderMoved";
+                    lastDetail = "track moved between frames: "
+                        + Describe(slider) + " -> " + Describe(fresh.Best)
+                        + "; nothing was pressed";
+                    lastSeen = fresh.Best;
+                }
+                else
+                {
+                    now = fresh.Best;
+                    break;
+                }
+            }
+            if (Environment.TickCount64 >= deadline
+                || state.CancelToken.IsCancellationRequested)
+                return new Outcome(false, lastReason, lastSeen, null, false,
+                    lastDetail + " (after " + attempts + " attempts)",
+                    attempts, lastCandidates);
+            if (anchor is { } a
+                && Environment.TickCount64 - lastKeepAlive >= 700)
+            {
+                desktop.Hover(a.X, a.Y, 60);   // keep player controls awake
+                lastKeepAlive = Environment.TickCount64;
+            }
+            Thread.Sleep(120);
+        }
 
         (int targetX, int targetY) = now.Target(fraction);
         desktop.Hover(now.HandleX, now.HandleY, 150);
         desktop.DragSlow(now.HandleX, now.HandleY, targetX, targetY);
-        desktop.WaitQuiet(150, 1500, state.CancelToken);
+        desktop.WaitQuiet(120, 700, state.CancelToken);
 
-        SliderFinder.Result after = SliderFinder.Find(desktop.CaptureFrame(), nearTrack);
+        SliderFinder.Result after = SliderFinder.Find(desktop.CaptureFrame(), nearTrack, anchor);
         SliderFinder.Slider? afterSlider = after.Best;
         double tolerance = Math.Max(0.04,
             8.0 / Math.Max(1, now.TrackEnd - now.TrackStart));
@@ -366,6 +460,11 @@ public static class SliderControl
         bool labelVerified = false;
         if (!handleVerified && expectLabels is { Count: > 0 })
         {
+            // The panel may close over the slider on release; the button
+            // label (e.g. "1.5x") is the surviving evidence. Keep the
+            // cursor moving first so auto-hiding controls stay visible
+            // for the text capture.
+            desktop.Hover(targetX, targetY, 60);
             Snapshot s = desktop.Capture();
             labelVerified = expectLabels.Any(label =>
                 ScreenBrief.ExactMatches(s.Items, label).Count > 0
@@ -376,8 +475,12 @@ public static class SliderControl
             verified ? "ok" : "sliderNotVerified",
             now, afterSlider, verified,
             verified
-                ? (handleVerified ? "handle re-detected at target" : "expected label showing")
-                : "drag sent but the new handle position could not be confirmed; "
-                    + "look before retrying (a retry press could pause playback)");
+                ? (handleVerified ? "handle re-detected at target: " + Describe(afterSlider!)
+                    : "expected label showing")
+                : "drag sent from " + Describe(now)
+                    + " but the new handle position could not be confirmed"
+                    + (afterSlider != null ? "; after: " + Describe(afterSlider) : "")
+                    + "; look before retrying (a retry press could pause playback)",
+            attempts, lastCandidates);
     }
 }

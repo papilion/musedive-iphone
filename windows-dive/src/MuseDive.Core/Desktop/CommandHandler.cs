@@ -447,8 +447,16 @@ public sealed class CommandHandler
         if (Num(p, "fraction") is not double fraction || fraction < 0 || fraction > 1)
             return Error("phone.swipe slider=true needs fraction 0..1");
         (int X, int Y, int W, int H)? region = null;
+        (int X, int Y)? anchor = null;
         string? nearLabel = JsonUtil.GetString(p, "near_label");
-        if (!string.IsNullOrEmpty(nearLabel))
+        if (Num(p, "near_x") is double nx && Num(p, "near_y") is double ny)
+        {
+            // Coordinates from the previous read: no fresh text capture
+            // (seconds of OCR) while an opened panel auto-hides.
+            anchor = ((int)nx, (int)ny);
+            region = SliderControl.RegionNear((int)nx, (int)ny);
+        }
+        else if (!string.IsNullOrEmpty(nearLabel))
         {
             Snapshot s = _desktop.Capture();
             List<TextItem> matches = ScreenBrief.LabelMatches(s.Items, nearLabel);
@@ -457,8 +465,8 @@ public sealed class CommandHandler
                 return Error("label not found: " + nearLabel,
                     ScreenPayload(s, full, s.Settled));
             TextItem near = matches[index];
-            region = (near.X - near.W / 2 - 60, near.Y - near.H / 2 - 70,
-                Math.Max(680, near.W + 560), 170);
+            anchor = (near.X, near.Y);
+            region = SliderControl.RegionNear(near.X, near.Y);
         }
         else if (Num(p, "region_x") is double rx && Num(p, "region_y") is double ry
             && Num(p, "region_w") is double rw && Num(p, "region_h") is double rh)
@@ -471,10 +479,12 @@ public sealed class CommandHandler
         JsonObject result = ActionResult("phone.swipe", p, () =>
         {
             outcome = SliderControl.Execute(_desktop, _state, fraction, region,
-                string.IsNullOrEmpty(expect) ? null : new[] { expect });
+                string.IsNullOrEmpty(expect) ? null : new[] { expect }, anchor);
             fields["slider_verified"] = outcome.Verified;
             fields["slider_reason"] = outcome.Reason;
             fields["slider_detail"] = outcome.Detail;
+            fields["slider_attempts"] = outcome.Attempts;
+            fields["slider_candidates"] = outcome.Candidates;
             if (outcome.Before != null)
             {
                 fields["handle_from"] = outcome.Before.Fraction;
@@ -482,6 +492,8 @@ public sealed class CommandHandler
                 {
                     ["x1"] = outcome.Before.StartX, ["y1"] = outcome.Before.StartY,
                     ["x2"] = outcome.Before.EndX, ["y2"] = outcome.Before.EndY,
+                    ["handle_x"] = outcome.Before.HandleX,
+                    ["handle_y"] = outcome.Before.HandleY,
                     ["vertical"] = outcome.Before.Vertical,
                     ["score"] = outcome.Before.Score,
                 };
