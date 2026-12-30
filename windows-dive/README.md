@@ -1,4 +1,4 @@
-# MuseDive Windows v0.1.16
+# MuseDive Windows v0.1.17
 
 이 Windows PC를 Muse 가젯으로 만들어, Muse가 화면을 읽고 마우스·키보드로
 조작할 수 있게 하는 앱입니다. Android판 MuseDive와 같은 명령 12개

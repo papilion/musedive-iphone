@@ -63,6 +63,7 @@ internal static class Program
             ("slider finder: Netflix white-on-white handle, progress rejected", SliderNetflixWhite),
             ("executor: SLIDE track-click fallback with EXPECT", ExecutorSlideFallback),
             ("executor: SLIDE fallback after transient ambiguity, reverse", ExecutorSlideFallbackTransient),
+            ("executor: SLIDE reopens panel toggled shut by TAP", ExecutorSlidePanelToggle),
         };
         int failures = 0;
         foreach ((string name, Action run) in tests)
@@ -506,15 +507,20 @@ internal static class Program
         public bool WaitQuiet(int quietMs, int timeoutMs, CancellationToken cancel) => true;
 
         public bool FallbackTrack;   // track line only, no detectable handle
+        public bool PanelToggle;     // anchor click toggles track visibility
+        public bool PanelOpen = true;
         public int FallbackTrackDy;  // track row offset from y=500
         public int AmbiguousFrames = -1;   // >=0: both sliders that many frames, then none
         public void Click(int x, int y, string button, bool doubleClick, int holdMs)
         {
             Actions.Add("click " + button + " " + x + "," + y + (doubleClick ? " double" : ""));
+            if (PanelToggle && Math.Abs(x - 400) <= 3 && Math.Abs(y - 500) <= 3)
+                PanelOpen = !PanelOpen;
             // Estimated fallback point for anchor (400,500), frame h=800:
             // scale 0.4, target x = 400 + (-354+150*1.5)*0.4 = 348 for
             // 1.5x, 400 + (-354+150*1.0)*0.4 = 318 for 1.0x.
-            if (!FallbackTrack || Math.Abs(y - (500 + FallbackTrackDy)) > 3) return;
+            if (!FallbackTrack || (PanelToggle && !PanelOpen)
+                || Math.Abs(y - (500 + FallbackTrackDy)) > 3) return;
             if (Math.Abs(x - 348) <= 3 && !Items.Any(i => i.Text == "1.5x"))
                 Items.Add(new TextItem("1.5x", 460, 500, 60, 30));
             if (Math.Abs(x - 318) <= 3 && !Items.Any(i => i.Text == "1.0x"))
@@ -560,7 +566,7 @@ internal static class Program
                     }
             }
             Fill(0, 0, w - 1, h - 1, 24, 24, 28);                 // dark menu
-            if (FallbackTrack)
+            if (FallbackTrack && (!PanelToggle || PanelOpen))
             {
                 // White/grey track line left of the 1.0x label at (400,500),
                 // no handle blob: detection must fail, line evidence passes.
@@ -1076,6 +1082,25 @@ internal static class Program
             "no EXPECT, no fallback");
         True(!desktop2.Actions.Any(a => a.StartsWith("click left 348")),
             "nothing clicked without EXPECT");
+    }
+
+    private static void ExecutorSlidePanelToggle()
+    {
+        // Real-device v0.1.16: down-slide ok, then TAP 1.0x while the
+        // panel was still open toggled it shut, up-slide sliderNotFound.
+        // SLIDE must click the anchor to reopen and then verify EXPECT.
+        var desktop = new FakeDesktop
+        {
+            HasSlider = false, FallbackTrack = true,
+            PanelToggle = true, PanelOpen = true,
+        };
+        desktop.Items.Add(new TextItem("1.0x", 400, 500, 60, 30, Clickable: true));
+        JsonObject report = new PlanExecutor(desktop, new FakeState()).Run(
+            "ADVPILOT 1; TAP 1.0x; SLIDE 1 NEAR 1.0x EXPECT 1.5x; SEE 1.5x; END");
+        Eq("verified", JsonUtil.Str(report, "outcome", ""),
+            "panel toggle reopen verified: " + report.ToJsonString());
+        True(desktop.Actions.Any(a => a.StartsWith("click left 348,500")),
+            "clicked track after reopen: " + string.Join(";", desktop.Actions));
     }
 
     private static void ExecutorSlideFallbackTransient()
