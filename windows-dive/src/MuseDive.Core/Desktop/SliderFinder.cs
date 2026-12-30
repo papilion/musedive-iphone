@@ -522,8 +522,15 @@ public static class SliderControl
                 if (lx < 0 || lx >= frame.Width) continue;
                 rowTotal++;
                 var on = frame.At(lx, fy);
-                if (Diff(on, frame.At(lx, fy - off)) > 35
-                    && Diff(on, frame.At(lx, fy + off)) > 35) rowHit++;
+                double dUp = Diff(on, frame.At(lx, fy - off));
+                double dDown = Diff(on, frame.At(lx, fy + off));
+                // Translucent unfilled track over bright video can sit
+                // close to one side's colour; the filled white part
+                // contrasts both. Count strong-one-side too, the 55%
+                // segment requirement still guards the click.
+                if ((dUp > 28 && dDown > 28)
+                    || (dUp > 70 && dDown > 14)
+                    || (dDown > 70 && dUp > 14)) rowHit++;
             }
             // Equal evidence: prefer the row nearest the anchor (track
             // centre, not its top edge, which a click could miss).
@@ -587,6 +594,7 @@ public static class SliderControl
         long deadline = startTick
             + (anchor != null && expectLabels is { Count: > 0 } ? 4500 : 3000);
         long notFoundSince = -1;
+        int panelToggles = 0;
         string fallbackDiagnostic = "";
         long lastKeepAlive = Environment.TickCount64;
         int attempts = 0;
@@ -675,6 +683,29 @@ public static class SliderControl
                         out string diagnostic) is { } fallback)
                     return fallback;
                 fallbackDiagnostic = diagnostic;
+                // Panel-toggle retry: the speed button TOGGLES its panel.
+                // A plan like "...SLIDE down; SEE; TAP 1.0x; SLIDE up..."
+                // taps the button while the panel is still open from the
+                // first SLIDE, closing it, so the second SLIDE finds no
+                // track and no line evidence (real-device v0.1.16:
+                // 1.5x->1.0x ok, 1.0x->1.5x sliderNotFound; same after a
+                // manual track click then TAP). Clicking the anchor
+                // (the speed button itself, never the video surface)
+                // flips the panel; one of the two states is open, so
+                // allow up to two toggles and re-search after each.
+                if (panelToggles < 2
+                    && diagnostic.Contains("line evidence"))
+                {
+                    panelToggles++;
+                    desktop.Click(anchorPoint.X, anchorPoint.Y, "left", false, 0);
+                    desktop.WaitQuiet(150, 900, state.CancelToken);
+                    notFoundSince = -1;
+                    deadline = Math.Max(deadline,
+                        Environment.TickCount64 + 2500);
+                    fallbackDiagnostic = diagnostic
+                        + "; toggled panel via anchor click #"
+                        + panelToggles + " and re-searching";
+                }
             }
             if (Environment.TickCount64 >= deadline
                 || state.CancelToken.IsCancellationRequested)
