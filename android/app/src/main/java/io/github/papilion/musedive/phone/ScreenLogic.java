@@ -2,6 +2,7 @@ package io.github.papilion.musedive.phone;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -25,6 +26,82 @@ import java.util.Set;
 public final class ScreenLogic {
 
     private ScreenLogic() {}
+
+    /**
+     * Scroll-drag easing, t in [0,1] to distance fraction. Quick start,
+     * soft release: the first 12% of the time covers 30% of the distance
+     * so the list's touch slop is crossed immediately and the gesture is
+     * unambiguously a scroll from the first frames, then a cubic ease-out
+     * brings the finger to rest at release so there is no fling past the
+     * target row. Front-loaded more than the v0.3.17 quadratic (25% in
+     * 15%, ~74% by half-time): that profile's long slow tail read as a
+     * sluggish scroll on the S23+ even at SCROLL 0.460 s, because the
+     * last quarter of the distance crawled through the second half of
+     * the gesture. Here ~85% of the distance is done by half-time and
+     * the tail is a short settle, not a crawl. Replaces the v0.3.7
+     * smoothstep (zero velocity at pickup): on the S23+ that drag
+     * completed (ok=true, dragPct=56) yet the Settings list did not move
+     * at all, while the v0.3.6 profile with a fast phase scrolled the
+     * same screen. Pure, so it is tested.
+     */
+    public static double scrollProfile(double t) {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        if (t < 0.12) return t / 0.12 * 0.30;
+        double u = (t - 0.12) / 0.88;
+        double rest = 1 - u;
+        return 0.30 + 0.70 * (1 - rest * rest * rest);
+    }
+
+    /**
+     * Extra drag fraction to top a short full scroll up toward ~64% of
+     * screen height, or 0 when it already moved enough. Measured
+     * v0.3.11: node-first scroll moved only 39% (911/2340) where the
+     * same node action had moved 64% before — the node's page size
+     * varies with where the list sits, so a full SCROLL verifies the
+     * distance, not just that something moved, and tops up the deficit
+     * with a short drag. Measured v0.3.12: a 0.225 drag fraction on top
+     * of a 39% node scroll landed at movedPct=90 — the drag moves the
+     * content roughly 2.3x its own length (fling carries past the
+     * release), so the top-up is 0.4x the deficit, clamped so it can
+     * neither be a no-op tap nor overshoot into a second page.
+     */
+    public static double scrollTopUpFraction(Integer movedPx, int heightPx) {
+        if (movedPx == null || heightPx <= 0) return 0;
+        double movedFraction = Math.abs(movedPx) / (double) heightPx;
+        if (movedFraction >= 0.55) return 0;
+        return Math.max(0.08, Math.min(0.20, (0.64 - movedFraction) * 0.4));
+    }
+
+    /** Whether a measured scroll actually moved: changed share or displacement. */
+    public static boolean scrollMoved(double changedShare, Integer movedPx, int heightPx) {
+        if (changedShare > STROKE_MOVED) return true;
+        return movedPx != null && heightPx > 0
+                && Math.abs(movedPx) >= Math.max(24, heightPx * 0.02);
+    }
+
+    /**
+     * Whether a scroll's movement is verified by a measured displacement.
+     * changedShare alone is not verification: v0.3.13 failures recorded
+     * changed=1.0, movedPx=unknown, ok=true after a node=none drag that
+     * had in fact overshot/lost the list. Unknown movement may stop the
+     * fallback chain (scrolling more would worsen an overshoot) but must
+     * never be reported ok.
+     */
+    public static boolean scrollVerified(Integer movedPx, int heightPx) {
+        return movedPx != null && heightPx > 0
+                && Math.abs(movedPx) >= Math.max(24, heightPx * 0.02);
+    }
+
+    /**
+     * Drag fraction when no scrollable node could be found. A blind
+     * full-page drag (58%) over a generic band overshoots unpredictably
+     * (v0.3.13 node=none failures); cap it so the target row stays
+     * within one recovery scroll. Nudges/top-ups pass through unchanged.
+     */
+    public static double noNodeDragFraction(double dragFraction) {
+        return dragFraction > 0.40 ? 0.36 : dragFraction;
+    }
 
     // ------------------------------------------------------------ screen shape
 
@@ -58,6 +135,17 @@ public final class ScreenLogic {
                     selected, scrollable, description, viewId);
         }
 
+        private volatile String foldedCache;
+
+        /** Folded text, computed once: fold() runs NFKC normalisation and
+         *  was being repeated for every pair in distinctSightings and
+         *  every settle/SEE comparison over the same immutable items. */
+        public String foldedText() {
+            String f = foldedCache;
+            if (f == null) { f = fold(text); foldedCache = f; }
+            return f;
+        }
+
         public int left() { return x - w / 2; }
         public int top() { return y - h / 2; }
         public int right() { return left() + w; }
@@ -81,8 +169,12 @@ public final class ScreenLogic {
             this.atMillis = atMillis;
         }
 
+        private volatile String fingerprintCache;
+
         /** Identity of what is on screen, for settle detection. Never logged with content. */
         public String fingerprint() {
+            String cached = fingerprintCache;
+            if (cached != null) return cached;
             StringBuilder b = new StringBuilder();
             b.append(packageName).append('/').append(width).append('x').append(height);
             for (Item i : items) {
@@ -91,7 +183,9 @@ public final class ScreenLogic {
                         .append(i.checked ? 'c' : '-').append(i.selected ? 's' : '-')
                         .append(i.focused ? 'f' : '-').append(i.enabled ? '-' : 'd');
             }
-            return b.toString();
+            String print = b.toString();
+            fingerprintCache = print;
+            return print;
         }
     }
 
@@ -197,6 +291,70 @@ public final class ScreenLogic {
         return out;
     }
 
+    // ------------------------------------------------------- biometric prompt
+
+    /**
+     * Packages that host the system biometric prompt. The prompt is a
+     * SystemUI dialog on stock Android and Samsung One UI; some OEMs use a
+     * dedicated biometrics package. A package alone is not proof (SystemUI
+     * also hosts the shade), so it must coincide with prompt text below,
+     * unless the package is biometric-specific.
+     */
+    private static final String[] BIOMETRIC_PACKAGES = {
+            "com.samsung.android.biometrics",
+            "com.android.biometrics",
+            "com.google.android.biometrics",
+    };
+
+    /** Folded prompt markers (Korean/English/Japanese/Chinese, common OEM wording). */
+    private static final String[] BIOMETRIC_TEXT_MARKERS = {
+            "지문", "생체 인식", "생체인증", "얼굴 인식", "얼굴인식",
+            "fingerprint", "biometric", "face recognition", "face unlock",
+            "指紋", "顔認証", "指纹", "面部识别", "人脸识别",
+    };
+
+    /**
+     * Whether a biometric prompt is showing, from the packages of all
+     * visible windows and the active window's items. Accuracy first: a
+     * biometric-specific package window counts on its own; SystemUI counts
+     * only with prompt text on screen, so the notification shade or a
+     * settings page mentioning 지문 in another app is not a prompt. The
+     * active package being SystemUI with prompt text also counts even if
+     * the window list was unavailable.
+     */
+    public static boolean biometricPromptVisible(java.util.List<String> windowPackages,
+                                                 Snapshot screen) {
+        boolean systemUiWindow = false;
+        if (windowPackages != null) {
+            for (String pkg : windowPackages) {
+                if (pkg == null) continue;
+                for (String bio : BIOMETRIC_PACKAGES) {
+                    if (pkg.equals(bio) || pkg.startsWith(bio + ".")) return true;
+                }
+                if (pkg.equals("com.android.systemui")) systemUiWindow = true;
+            }
+        }
+        if (screen == null) return false;
+        boolean promptText = false;
+        for (Item item : screen.items) {
+            String folded = item.foldedText();
+            for (String marker : BIOMETRIC_TEXT_MARKERS) {
+                if (folded.contains(marker)) { promptText = true; break; }
+            }
+            if (promptText) break;
+        }
+        if (!promptText) return false;
+        return systemUiWindow || "com.android.systemui".equals(screen.packageName);
+    }
+
+    /** A package that is a real app in front, not a system surface. */
+    public static boolean isAppPackage(String pkg, String homePackage, String ownPackage) {
+        return pkg != null && !pkg.isEmpty()
+                && !pkg.equals("com.android.systemui")
+                && !pkg.equals(homePackage)
+                && !pkg.equals(ownPackage);
+    }
+
     // ---------------------------------------------------------------- matching
 
     /** Reading order: rows first, then left to right inside a row. */
@@ -235,7 +393,7 @@ public final class ScreenLogic {
     }
 
     private static boolean isSameSighting(Item a, Item b, int width, int height) {
-        if (a.text.isEmpty() || !fold(a.text).equals(fold(b.text))) return false;
+        if (a.text.isEmpty() || !a.foldedText().equals(b.foldedText())) return false;
         double dx = width <= 0 ? 0 : (double) (a.x - b.x) / width;
         double dy = height <= 0 ? 0 : (double) (a.y - b.y) / height;
         // A row and the text inside it share a centre vertically but not horizontally,
@@ -245,14 +403,25 @@ public final class ScreenLogic {
         return Math.hypot(dx, dy) <= SAME_Y || (overlap && Math.abs(dy) <= SAME_Y);
     }
 
-    /** Items that spell one of the labels out, one per place, in reading order. */
+    /** Clickable/editable first, then the shortest text: a button beats a title. */
+    private static void rankForTap(List<Item> hits) {
+        hits.sort(Comparator
+                .comparingInt((Item i) -> i.clickable || i.editable ? 0 : 1)
+                .thenComparingInt(i -> i.foldedText().length()));
+    }
+
+    /** Items that spell one of the labels out, one per place, tap-ranked. */
     public static List<Item> exactMatches(Snapshot screen, List<String> labels) {
         Set<String> wanted = folded(labels);
         List<Item> hits = new ArrayList<>();
         for (Item item : screen.items) {
-            if (spellsOut(item.text, wanted)) hits.add(item);
+            String folded = item.foldedText();
+            if (!folded.isEmpty() && (wanted.contains(folded)
+                    || wanted.contains(withoutEdgeSymbols(folded)))) hits.add(item);
         }
-        return distinctSightings(hits, screen.width, screen.height);
+        List<Item> out = distinctSightings(hits, screen.width, screen.height);
+        rankForTap(out);
+        return out;
     }
 
     /**
@@ -267,9 +436,19 @@ public final class ScreenLogic {
         List<Item> hits = new ArrayList<>();
         if (wanted.isEmpty()) return hits;
         for (Item item : screen.items) {
-            if (fold(item.text).contains(wanted)) hits.add(item);
+            String folded = item.foldedText();
+            if (!folded.contains(wanted)) continue;
+            // A long non-clickable sentence containing the word is a
+            // title ("앱을 설치하시겠습니까?" for label 설치, measured
+            // 2026-12-30), not the button: tapping it does nothing and
+            // hides the real target. Short row text still matches.
+            if (!item.clickable && !item.editable
+                    && folded.length() > wanted.length() * 2 + 6) continue;
+            hits.add(item);
         }
-        return distinctSightings(hits, screen.width, screen.height);
+        List<Item> out = distinctSightings(hits, screen.width, screen.height);
+        rankForTap(out);
+        return out;
     }
 
     /** Where a plan may click: clear of the status bar and the navigation bar. */
@@ -278,6 +457,24 @@ public final class ScreenLogic {
         double x = (double) item.x / screen.width;
         double y = (double) item.y / screen.height;
         return x >= 0.02 && x <= 0.98 && y >= CONTENT_TOP && y <= 0.955;
+    }
+
+    /**
+     * Where a plan should click without first scrolling the item toward the
+     * middle: fully on screen and clear of both edges. Measured on the
+     * S23+ (v0.3.6): 배터리 sat at y=2303 of 2340, half under the bottom
+     * edge; the centre was outside the tap region, so TAP reported
+     * labelNotFound and the search scroll then moved a full page past it.
+     * An exact match that is visible but not comfortable is a reason to
+     * nudge-scroll, not to scan a page or to tap the clipped row.
+     */
+    public static boolean comfortableTap(Item item, Snapshot screen) {
+        if (!inTapRegion(item, screen)) return false;
+        if (screen.height <= 0) return true;
+        double y = (double) item.y / screen.height;
+        return y >= 0.12 && y <= 0.88
+                && item.top() >= screen.height * 0.04
+                && item.bottom() <= screen.height * 0.97;
     }
 
     // ------------------------------------------------------------------ change
@@ -293,7 +490,7 @@ public final class ScreenLogic {
             // when it shows the same words, and a pixel of jitter is not.
             long bx = screen.width <= 0 ? i.x : Math.round((double) i.x / screen.width / 0.02);
             long by = screen.height <= 0 ? i.y : Math.round((double) i.y / screen.height / 0.02);
-            out.add(fold(i.text) + "@" + bx + "," + by
+            out.add(i.foldedText() + "@" + bx + "," + by
                     + (i.checkable ? (i.checked ? "c" : "u") : "")
                     + (i.selected ? "s" : "") + (i.enabled ? "" : "d"));
         }
@@ -328,10 +525,194 @@ public final class ScreenLogic {
         return changedShare(before, after) > KEY_CHANGED;
     }
 
-    private static boolean wasThere(Item hit, Snapshot earlier) {
-        String text = fold(hit.text);
+    /**
+     * Whether a tap visibly did something: the page changed, or the
+     * tapped row itself changed state (a switch/check whose page share
+     * is too small to cross screenChanged on a long list). This is the
+     * gate for alternating tap retries (v0.3.22): retrying a tap that
+     * already worked would toggle it back, so a row change counts as
+     * an effect even when the page as a whole barely moved. Focus
+     * alone never counts (rowChanged excludes it).
+     */
+    public static boolean tapEffectSeen(Snapshot before, Snapshot after, Item clicked) {
+        if (before == null || after == null) return false;
+        return screenChanged(before, after) || rowChanged(clicked, before, after);
+    }
+
+    /**
+     * Whether a clickable ancestor's bounds are a plausible tap target
+     * for a point inside it, rather than the whole window wearing a
+     * click handler. A card/row/button may span the full width, but a
+     * node covering (nearly) the full width AND height is the root
+     * container: ACTION_CLICK on it is not the control the label sits
+     * in, and clicking it could fire an unrelated whole-screen handler.
+     */
+    public static boolean plausibleClickAncestor(int w, int h, int screenW, int screenH) {
+        if (w <= 0 || h <= 0) return false;
+        if (screenW <= 0 || screenH <= 0) return true;
+        return !(w >= screenW * 0.98 && h >= screenH * 0.92);
+    }
+
+    /** Tap methods, in the order alternating retries walk them. */
+    public enum TapMethod { CLICK, GESTURE }
+
+    /**
+     * Method for retry {@code attempt} (0-based) given the first method
+     * tried: attempts alternate click/gesture. When no clickable
+     * ancestor exists at all, every attempt is a gesture (the first
+     * may have been swallowed by scroll inertia or a transition).
+     */
+    public static TapMethod tapMethodForAttempt(TapMethod first, int attempt,
+                                                boolean clickAvailable) {
+        if (!clickAvailable) return TapMethod.GESTURE;
+        if (attempt % 2 == 0) return first;
+        return first == TapMethod.CLICK ? TapMethod.GESTURE : TapMethod.CLICK;
+    }
+
+    /**
+     * Whether an empty-text clickable/checkable node is a plausible
+     * preference row whose title lives in a child (Samsung Settings
+     * switch rows, measured 2027-01-01: USB/무선 디버깅 title and
+     * summary never reached texts, so label tap said labelNotFound
+     * and a coordinate tap found no clickable ancestor). The row
+     * itself carries no text; its title child may be marked not
+     * important for accessibility. A full-window container is not a
+     * row, and a node that is neither clickable nor checkable has
+     * no action for a synthesized label to take.
+     */
+    public static boolean plausibleRowSynthesis(int w, int h, int screenW, int screenH,
+                                                boolean clickable, boolean checkable) {
+        if (!clickable && !checkable) return false;
+        if (w <= 0 || h <= 0) return false;
+        if (screenW <= 0 || screenH <= 0) return true;
+        return w < screenW * 0.98 || h < screenH * 0.30;
+    }
+
+    /**
+     * The title text inside a row's bounds: the topmost, then
+     * leftmost, non-empty text item whose centre sits in the row
+     * and which is smaller than the row (the row's own synthesized
+     * item must not title itself). Clickable/editable children are
+     * controls of their own, not the row's title. Null when the
+     * row shows no title text at all.
+     */
+    public static Item rowTitleCandidate(Item row, List<Item> items) {
+        Item best = null;
+        long rowArea = (long) row.w * row.h;
+        for (Item i : items) {
+            if (i == row || i.text.trim().isEmpty()) continue;
+            if (i.clickable || i.editable) continue;
+            if (i.x < row.left() || i.x >= row.right()
+                    || i.y < row.top() || i.y >= row.bottom()) continue;
+            if ((long) i.w * i.h >= rowArea) continue;
+            if (best == null || i.top() < best.top()
+                    || (i.top() == best.top() && i.left() < best.left())) best = i;
+        }
+        return best;
+    }
+
+    /**
+     * The list row a coordinate point falls in, for snapping a
+     * screenshot coordinate to the row's current centre: the
+     * smallest clickable/checkable item containing the point whose
+     * height is row-like (not a page container). Null when the
+     * point is not in such a row — the coordinate then stands as
+     * given. A list that shifted between screenshot and tap
+     * (measured 2027-01-01, developer options) otherwise lands
+     * the gesture on whatever row slid under the stale point.
+     */
+    public static Item snapPointToRow(int x, int y, List<Item> items, int screenH) {
+        Item best = null;
+        long bestArea = Long.MAX_VALUE;
+        for (Item i : items) {
+            if (!i.clickable && !i.checkable) continue;
+            if (screenH > 0 && i.h > screenH * 0.18) continue;
+            if (x < i.left() || x >= i.right() || y < i.top() || y >= i.bottom()) continue;
+            long area = (long) i.w * i.h;
+            if (area < bestArea) { bestArea = area; best = i; }
+        }
+        return best;
+    }
+
+    /** Screen state for honest reporting: off / locked / no_window / on. */
+    public static String classifyScreenState(boolean interactive, boolean keyguardLocked,
+                                             boolean hasWindow) {
+        if (!interactive) return "off";
+        if (keyguardLocked) return "locked";
+        if (!hasWindow) return "no_window";
+        return "on";
+    }
+
+    /** Same label still at (nearly) the same place: the tap target did not move or vanish. */
+    public static boolean samePlace(Item a, Item b, int width, int height) {
+        if (a == null || b == null) return false;
+        double dx = width <= 0 ? Math.abs(a.x - b.x) : Math.abs((double) (a.x - b.x) / width);
+        double dy = height <= 0 ? Math.abs(a.y - b.y) : Math.abs((double) (a.y - b.y) / height);
+        return dx <= 0.03 && dy <= 0.03;
+    }
+
+    /**
+     * How far the content moved vertically between two snapshots, in display
+     * pixels: positive when it moved up (scrolled down). Median over items
+     * whose folded text is unique on both screens and whose x barely moved,
+     * so a fixed header or a duplicated label cannot skew it. Null when
+     * fewer than two such items survive — a full-page scroll may leave none,
+     * which is itself information the caller records as unknown, not zero.
+     * Used for scroll diagnostics (device.health last_scroll).
+     */
+    public static Integer medianVerticalDisplacement(Snapshot before, Snapshot after) {
+        if (before == null || after == null) return null;
+        java.util.Map<String, Item> a = uniqueByText(before);
+        java.util.Map<String, Item> b = uniqueByText(after);
+        List<Integer> dys = new ArrayList<>();
+        for (java.util.Map.Entry<String, Item> e : a.entrySet()) {
+            Item other = b.get(e.getKey());
+            if (other == null) continue;
+            if (before.width > 0
+                    && Math.abs((double) (e.getValue().x - other.x) / before.width) > 0.05) continue;
+            // Fixed chrome (app bar, search field, navigation bar) does not
+            // scroll with the list. Counting it is how a scroll that
+            // overshot to the bottom of Settings (v0.3.6) recorded
+            // movedPx=0: the only common items left were the fixed header
+            // rows, all with dy=0. Chrome is not evidence either way.
+            if (before.height > 0
+                    && ((e.getValue().y < before.height * 0.14
+                            && other.y < before.height * 0.14)
+                        || (e.getValue().y > before.height * 0.94
+                            && other.y > before.height * 0.94))) continue;
+            dys.add(e.getValue().y - other.y);
+        }
+        if (dys.size() < 2) return null;
+        // A couple of rows that barely moved (a sticky section header, a
+        // row the list kept pinned) must not outvote the rows that did:
+        // when at least two items clearly displaced, the median is theirs.
+        // When nothing clearly displaced, the small median stands — that
+        // is a scroll that genuinely went nowhere, and 0 is honest there.
+        double clear = Math.max(24, before.height * 0.01);
+        List<Integer> displaced = new ArrayList<>();
+        for (int dy : dys) if (Math.abs(dy) >= clear) displaced.add(dy);
+        List<Integer> use = displaced.size() >= 2 ? displaced : dys;
+        Collections.sort(use);
+        int mid = use.size() / 2;
+        return use.size() % 2 == 1 ? use.get(mid) : (use.get(mid - 1) + use.get(mid)) / 2;
+    }
+
+    private static java.util.Map<String, Item> uniqueByText(Snapshot s) {
+        java.util.Map<String, Item> out = new java.util.HashMap<>();
+        Set<String> dup = new HashSet<>();
+        for (Item i : s.items) {
+            String key = i.foldedText();
+            if (key.isEmpty()) continue;
+            if (out.put(key, i) != null) dup.add(key);
+        }
+        for (String key : dup) out.remove(key);
+        return out;
+    }
+
+    public static boolean wasThere(Item hit, Snapshot earlier) {
+        String text = hit.foldedText();
         for (Item i : earlier.items) {
-            if (!fold(i.text).equals(text)) continue;
+            if (!i.foldedText().equals(text)) continue;
             double dx = earlier.width <= 0 ? 0 : Math.abs((double) (i.x - hit.x) / earlier.width);
             double dy = earlier.height <= 0 ? 0 : Math.abs((double) (i.y - hit.y) / earlier.height);
             if (dx < SAME_X && dy < SAME_Y) return true;
@@ -365,8 +746,11 @@ public final class ScreenLogic {
         Set<String> out = new HashSet<>();
         for (Item i : screen.items) {
             if (i.y < row.top() - margin || i.y > row.bottom() + margin) continue;
-            out.add(fold(i.text) + (i.checkable ? (i.checked ? "|c" : "|u") : "")
-                    + (i.selected ? "|s" : "") + (i.enabled ? "" : "|d") + (i.focused ? "|f" : ""));
+            // Focus/selection are side effects of the click itself, not
+            // its result: counting them let a tap that navigated nowhere
+            // confirm itself (v0.3.18 SEE 0.021 s on the settings list).
+            out.add(i.foldedText() + (i.checkable ? (i.checked ? "|c" : "|u") : "")
+                    + (i.enabled ? "" : "|d"));
         }
         return out;
     }
@@ -379,6 +763,51 @@ public final class ScreenLogic {
      * spinner, a clock) does not make the old screen a result. Where a key shows its
      * effect is not known, so after a key any real change of the page counts.
      */
+    /**
+     * SEE fast path over exact-match hits found without a full tree walk
+     * (AccessibilityNodeInfo.findAccessibilityNodeInfosByText). Only the
+     * cases decidable from the hits alone return true: a hit clear of
+     * the banner band (so the banner rule cannot apply) that is new
+     * against the baseline, or any such hit when there is no deed to
+     * prove. Everything else returns false and the caller falls back to
+     * the full-snapshot {@link #seeSatisfied} — same verdict, the fast
+     * path only ever proves, never disproves.
+     */
+    /** Jaccard overlap of the two screens' word sets, position aside. */
+    private static double textOverlap(Snapshot a, Snapshot b) {
+        Set<String> x = new HashSet<>(), y = new HashSet<>();
+        for (Item i : a.items) if (!i.foldedText().isEmpty()) x.add(i.foldedText());
+        for (Item i : b.items) if (!i.foldedText().isEmpty()) y.add(i.foldedText());
+        if (x.isEmpty() || y.isEmpty()) return 0;
+        int shared = 0;
+        for (String t : x) if (y.contains(t)) shared++;
+        return (double) shared / (x.size() + y.size() - shared);
+    }
+
+    /** The hit's words were nowhere on the baseline screen at all. */
+    private static boolean textAbsent(Item hit, Snapshot baseline) {
+        String text = hit.foldedText();
+        for (Item i : baseline.items) if (i.foldedText().equals(text)) return false;
+        return true;
+    }
+
+    public static boolean seeFastSatisfied(List<Item> hits, int height,
+                                           Snapshot baseline, Deed deed) {
+        for (Item hit : hits) {
+            if (height > 0 && (double) hit.y / height < BANNER_BAND) continue;
+            if (deed == null || baseline == null) return true;
+            // After a click, the same words in a new place prove nothing
+            // on their own: the tapped row itself, shifted by a scroll or
+            // a stale baseline, is exactly that (v0.3.18 false SEE).
+            // Only words the baseline never showed prove a click here;
+            // everything else waits for the full-snapshot verdict.
+            if (deed.kind == Deed.Kind.CLICK) {
+                if (textAbsent(hit, baseline)) return true;
+            } else if (!wasThere(hit, baseline)) return true;
+        }
+        return false;
+    }
+
     public static boolean seeSatisfied(List<String> labels, Snapshot now, Snapshot baseline, Deed deed) {
         List<Item> hits = new ArrayList<>();
         for (Item hit : exactMatches(now, labels)) {
@@ -386,18 +815,37 @@ public final class ScreenLogic {
         }
         if (hits.isEmpty()) return false;
         if (deed == null || baseline == null) return true;
-        for (Item hit : hits) {
-            if (!wasThere(hit, baseline)) return true;
-        }
         double share = changedShare(baseline, now, BANNER_BAND, CONTENT_BOTTOM);
-        if (share > PAGE_TURNED) return true;
         switch (deed.kind) {
-            case CLICK:
-                return rowChanged(deed.clicked, baseline, now);
+            case CLICK: {
+                // Accuracy over speed: a click is confirmed only by words
+                // the baseline never showed, a replaced page, the clicked
+                // row's real state change, or a new non-clickable sighting
+                // (a title/dialog text, not the row itself) on a page that
+                // measurably changed. The tapped row still sitting in the
+                // list — same place, shifted, focused — confirms nothing.
+                for (Item hit : hits) if (textAbsent(hit, baseline)) return true;
+                // A replaced page, not the same words shifted: a scrolled
+                // list changes every position bucket (share ~1) while
+                // showing the same text set, and must not read as a turn.
+                if (share > PAGE_TURNED && textOverlap(baseline, now) <= 0.6) return true;
+                // Row-band comparison is only meaningful on a page that
+                // stayed put; on a shifted list another row sits in the
+                // band and "changed" is just the shift.
+                if (share <= 0.30 && rowChanged(deed.clicked, baseline, now)) return true;
+                if (share > STROKE_MOVED) {
+                    for (Item hit : hits) {
+                        if (!hit.clickable && !wasThere(hit, baseline)) return true;
+                    }
+                }
+                return false;
+            }
             case KEY:
+                for (Item hit : hits) if (!wasThere(hit, baseline)) return true;
                 return share > KEY_CHANGED;
             case STROKE:
             default:
+                for (Item hit : hits) if (!wasThere(hit, baseline)) return true;
                 return false;
         }
     }

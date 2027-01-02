@@ -146,13 +146,14 @@ public class ProtocolTests {
 
     @Test public void commandsAndQueueLimit() {
         Map<String, Object> c = Commands.registered();
-        assertEquals(12, c.size());
+        assertEquals(13, c.size()); // + device.wait_for (v0.3.21)
         assertEquals(120000, Json.integer(Json.asObj(c.get("phone.run")), "timeout_ms", 0));
         assertEquals(60000, Json.integer(Json.asObj(c.get("phone.type")), "timeout_ms", 0));
         assertEquals(20.0, Commands.queueLimit(null, "phone.tap"), 0.0);
         assertEquals(20.0, Commands.queueLimit(45.0, "phone.tap"), 0.0);
         assertEquals(13.0, Commands.queueLimit(60.0, "phone.type"), 0.0);
         assertEquals(1.0, Commands.queueLimit(15.0, "phone.run"), 0.0);
+        assertEquals(90000, Json.integer(Json.asObj(c.get("device.wait_for")), "timeout_ms", 0));
     }
 
     @Test public void pairingSessionRouting() {

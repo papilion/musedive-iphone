@@ -88,6 +88,19 @@ public class ProtocolVectorTests {
         assertEquals("phone.screen", msgs.get(0).get("command"));
     }
 
+    @Test public void refreshFailureDetailKeepsOnlySafeCode() {
+        assertEquals("네트워크 오류", MuseBridge.refreshFailureDetail(null, new byte[0]));
+        assertEquals("HTTP 401, refresh_revoked", MuseBridge.refreshFailureDetail(401,
+                "{\"error_code\":\"refresh_revoked\"}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("HTTP 403, invalid_sdk_token", MuseBridge.refreshFailureDetail(403,
+                "{\"error\":{\"code\":\"invalid_sdk_token\"}}".getBytes(StandardCharsets.UTF_8)));
+        // Free-form messages (which could echo a credential) are dropped.
+        assertEquals("HTTP 401", MuseBridge.refreshFailureDetail(401,
+                "{\"error\":\"bad token abc def\"}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("HTTP 500", MuseBridge.refreshFailureDetail(500,
+                "not json".getBytes(StandardCharsets.UTF_8)));
+    }
+
     @Test public void gateSerialisesAndTimesOut() throws Exception {
         MuseBridge.Gate g = new MuseBridge.Gate();
         MuseBridge.Gate.Ticket a = g.reserve(5), b = g.reserve(0.2);

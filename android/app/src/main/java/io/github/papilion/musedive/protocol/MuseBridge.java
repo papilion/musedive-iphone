@@ -58,6 +58,17 @@ public final class MuseBridge {
     public void setCommandHandler(CommandHandler h) { handler = h; }
     public boolean isPaired() { return record != null; }
     public boolean isConnected() { return connected; }
+
+    /** Waits up to {@code ms} for the live session; true once connected. */
+    public boolean awaitConnected(long ms) {
+        long until = System.currentTimeMillis() + ms;
+        while (!connected && session == null && System.currentTimeMillis() < until) {
+            try { Thread.sleep(20); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); return false;
+            }
+        }
+        return connected && session != null;
+    }
     public String nodeId() { PairingRecord r = record; return r == null ? "" : r.node_id; }
     public String status() { return status; }
     private void setStatus(String s) {
@@ -105,7 +116,15 @@ public final class MuseBridge {
         Session s = session;
         if (s == null || !connected) return "Muse에 연결되어 있지 않습니다";
         byte[] body = VoiceProtocol.noteBody(nodeId(), pcm16k, VoiceProtocol.SIDE_CHAT_SESSION_ID);
-        if (session != s || !connected) return "Muse에 연결되어 있지 않습니다";
+        // The connection may have dropped and reconnected while the user
+        // was speaking: the session object changed but Muse is connected
+        // again, and the main screen rightly says so. Send on the live
+        // session instead of reporting "not connected" from the stale one.
+        if (!connected) return "Muse에 연결되어 있지 않습니다";
+        if (session != s) {
+            s = session;
+            if (s == null) return "Muse에 연결되어 있지 않습니다";
+        }
         return s.voiceTurn(body, VoiceProtocol.SIDE_CHAT_SESSION_ID, cb);
     }
 
@@ -246,13 +265,24 @@ public final class MuseBridge {
             if (!wantConnected) break;
             if (http != null && http == 401) {
                 setStatus("토큰을 갱신하는 중…");
-                String[] refreshed = refreshToken(current);
-                if (refreshed != null) {
-                    current.access_token = refreshed[0]; current.refresh_token = refreshed[1];
+                Object[] refreshed = refreshToken(current);
+                String[] tokens = (String[]) refreshed[0];
+                if (tokens != null) {
+                    current.access_token = tokens[0]; current.refresh_token = tokens[1];
                     record = current; store.save(current.toJson());
                     continue;
                 }
-                connected = false; setStatus("토큰이 만료됐습니다. 다시 페어링해 주세요.");
+                // Keep the failure reason visible: a revoked/rotated refresh
+                // token (4xx) needs re-pairing, while a network error or 5xx
+                // is transient and worth retrying instead of giving up.
+                String detail = (String) refreshed[1];
+                Integer refreshHttp = (Integer) refreshed[2];
+                connected = false;
+                if (refreshHttp == null || refreshHttp >= 500) {
+                    setStatus("토큰 갱신 실패 (" + detail + "), 다시 시도하는 중…");
+                    sleep(backoff); backoff = Math.min(backoff * 2, 20); continue;
+                }
+                setStatus("토큰이 만료됐습니다 (갱신 실패: " + detail + "). 다시 페어링해 주세요.");
                 return;
             }
             Object[] selected = PairingRecord.VmSelector.select(vms, current.preferred_vm_id);
@@ -266,7 +296,15 @@ public final class MuseBridge {
             Session s = new Session(PairingRecord.ServerHosts.noiseHost(current.noise_host),
                     sessionId, vm.vmAuthToken, current.node_id);
             session = s;
-            String outcome = s.run();
+            String outcome;
+            try {
+                outcome = s.run();
+            } catch (Throwable e) {
+                // A dead loop thread never reconnects and connect() will
+                // not restart it while wantConnected stands; isolate and
+                // fall through to the normal backoff/reconnect below.
+                outcome = "session error (" + e.getClass().getSimpleName() + ")";
+            }
             if (session == s) session = null;
             boolean was = connected; connected = false; gate.expireAll();
             if (!wantConnected) break;
@@ -341,7 +379,9 @@ public final class MuseBridge {
                 .get("vm_list") instanceof List; }
         catch (Exception e) { return false; }
     }
-    private String[] refreshToken(PairingRecord rec) {
+    /** @return {String[]{access, refresh} or null, failure detail, HTTP status or null}.
+     *  The detail never carries a token or a free-form server message. */
+    private Object[] refreshToken(PairingRecord rec) {
         String raw = rec.refresh_token.contains(":")
                 ? rec.refresh_token.substring(rec.refresh_token.lastIndexOf(':') + 1) : rec.refresh_token;
         Map<String, Object> body = Json.obj("device_id", rec.node_id);
@@ -350,13 +390,36 @@ public final class MuseBridge {
                 headers("Authorization", "Bearer hatch_refresh:" + raw,
                         "Content-Type", "application/json", "User-Agent", USER_AGENT),
                 Crypto.utf8(Json.stringify(body)));
-        if (r[0] == null || (Integer) r[0] != 200) return null;
+        Integer code = (Integer) r[0];
+        if (code == null || code != 200)
+            return new Object[]{null, refreshFailureDetail(code, (byte[]) r[1]), code};
         try {
             Map<String, Object> o = Json.asObj(Json.parse(new String((byte[]) r[1], StandardCharsets.UTF_8)));
             if (o.get("payload") instanceof Map) o = Json.asObj(o.get("payload"));
             String a = Json.str(o, "access_token", ""), f = Json.str(o, "refresh_token", "");
-            return a.isEmpty() || f.isEmpty() ? null : new String[]{a, f};
-        } catch (Exception e) { return null; }
+            if (a.isEmpty() || f.isEmpty())
+                return new Object[]{null, "HTTP 200, 응답에 토큰 없음", code};
+            return new Object[]{new String[]{a, f}, null, code};
+        } catch (Exception e) {
+            return new Object[]{null, "HTTP 200, 응답 형식 오류", code};
+        }
+    }
+    /** "네트워크 오류", or "HTTP 401" plus a short machine-readable error
+     *  code when the body carries one. Free-form messages are dropped so a
+     *  server echo can never leak a credential into the status line. */
+    static String refreshFailureDetail(Integer code, byte[] body) {
+        if (code == null) return "네트워크 오류";
+        String detail = "HTTP " + code;
+        try {
+            Map<String, Object> o = Json.asObj(Json.parse(new String(body, StandardCharsets.UTF_8)));
+            for (String key : new String[]{"error_code", "code", "error"}) {
+                Object v = o.get(key);
+                if (v instanceof Map) v = Json.asObj(v).get("code");
+                if (v instanceof String && ((String) v).matches("[A-Za-z0-9_.\\-]{1,64}"))
+                    return detail + ", " + v;
+            }
+        } catch (Exception ignored) { }
+        return detail;
     }
 
     /** FIFO command gate (upstream CommandGate): tickets in arrival order, queue deadline,
@@ -509,7 +572,7 @@ public final class MuseBridge {
             Gate.Ticket ticket = command.equals("device.health") ? null
                     : gate.reserve(Commands.queueLimit(Commands.timeoutSeconds(command), command));
             Thread t = new Thread(() -> {
-                Map<String, Object> result;
+                Map<String, Object> result = null;
                 boolean acquired = false;
                 try {
                     if (ticket != null) {
@@ -521,6 +584,11 @@ public final class MuseBridge {
                         }
                     }
                     result = dispatch(command, params);
+                } catch (Throwable e) {
+                    // An Error in a command must still produce a reply;
+                    // a dead invoke thread reads as a dead gadget.
+                    result = Json.obj("ok", false,
+                            "error", "command failed (" + e.getClass().getSimpleName() + ")");
                 } finally { if (acquired) gate.leave(); }
                 reply(id, result);
             }, "musedive-invoke");
@@ -539,8 +607,9 @@ public final class MuseBridge {
             try {
                 Map<String, Object> r = h.handle(command, params);
                 return r == null ? Json.obj("ok", false, "error", "handler returned nothing") : r;
-            } catch (Exception e) {
-                return Json.obj("ok", false, "error", "command failed: " + brief(e));
+            } catch (Throwable e) {
+                return Json.obj("ok", false, "error",
+                        "command failed (" + e.getClass().getSimpleName() + ")");
             }
         }
         private void reply(String id, Map<String, Object> result) {

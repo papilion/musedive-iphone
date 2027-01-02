@@ -47,6 +47,8 @@ public final class TalkController {
     private Thread worker;
     private TextToSpeech tts;
     private volatile boolean ttsReady;
+    private int spokenChars;
+    private boolean streamingSpoke;
 
     public TalkController(Context ctx, Supplier<MuseBridge> bridges) {
         this.ctx = ctx.getApplicationContext();
@@ -112,6 +114,12 @@ public final class TalkController {
 
     private void turn(MuseBridge bridge) {
         try {
+            // Paired is not connected. Kick the connection and record in
+            // parallel instead of making the user wait out the reconnect
+            // before speaking; the wait happens after recording, by which
+            // time it is usually already up.
+            boolean needConnect = !bridge.isConnected();
+            if (needConnect) bridge.connect();
             emit(Phase.LISTENING, "듣고 있습니다. 말을 마치면 잠시 기다리거나 버튼을 다시 누르세요.");
             VoiceRecorder.Result r = recorder.record();
             if (cancelled || (r != null && r.cancelled)) {
@@ -126,8 +134,18 @@ public final class TalkController {
                 emit(Phase.IDLE, "말소리를 듣지 못했습니다. 다시 눌러 말씀해 주세요.");
                 return;
             }
+            if (needConnect && !bridge.awaitConnected(8000)) {
+                emit(Phase.IDLE, "Muse에 아직 연결되지 않았습니다. 연결이 되면 다시 눌러 주세요.");
+                return;
+            }
+            if (cancelled) {
+                emit(Phase.IDLE, "대화를 멈췄습니다.");
+                return;
+            }
             emit(Phase.THINKING, "Muse에게 보냈습니다. 답을 기다리는 중입니다.");
             StringBuilder reply = new StringBuilder();
+            spokenChars = 0;
+            streamingSpoke = false;
             String error = bridge.voiceTurn(r.pcm, new MuseBridge.VoiceCallbacks() {
                 @Override public void onHeard(String text) {
                     if (text == null || text.isEmpty()) return;
@@ -142,6 +160,10 @@ public final class TalkController {
                         String soFar = reply.toString();
                         Listener l = listener;
                         if (l != null) main.post(() -> l.onReply(soFar));
+                        // Speak each completed sentence as it arrives
+                        // instead of waiting for the whole reply: first
+                        // audio is what the user feels as response speed.
+                        speakSentences(soFar, false);
                     }
                 }
             });
@@ -160,7 +182,8 @@ public final class TalkController {
                 return;
             }
             emit(Phase.SPEAKING, "답을 읽고 있습니다.");
-            speakAndWait(text);
+            synchronized (reply) { speakSentences(text, true); }
+            waitSpeechDone();
             emit(Phase.IDLE, cancelled ? "대화를 멈췄습니다." : "대화를 누르면 다시 이야기할 수 있습니다.");
         } catch (RuntimeException e) {
             emit(Phase.IDLE, "음성 대화 중 오류가 났습니다: " + e.getClass().getSimpleName());
@@ -184,6 +207,9 @@ public final class TalkController {
         }
     }
 
+    /** Warm the TTS engine before the user speaks, not during the turn. */
+    public void prewarm() { ensureTts(); }
+
     private void ensureTts() {
         if (tts != null) return;
         tts = new TextToSpeech(ctx, status -> {
@@ -196,14 +222,36 @@ public final class TalkController {
         });
     }
 
-    private void speakAndWait(String text) {
-        // TTS initialisation is asynchronous; a turn gives it the whole recording
-        // plus network wait, so this short grace is only for very fast failures.
-        for (int i = 0; i < 30 && !ttsReady && !cancelled; i++) sleep(100);
+    /** Queue completed sentences from the growing reply; final=true flushes the tail. */
+    private void speakSentences(String soFar, boolean fin) {
+        if (cancelled || !ttsReady || tts == null) return;
+        if (spokenChars > soFar.length()) return;   // reply was revised; final pass decides
+        int cut = spokenChars;
+        if (fin) {
+            cut = soFar.length();
+        } else {
+            for (int i = spokenChars; i < soFar.length(); i++) {
+                char c = soFar.charAt(i);
+                if ((c == '.' || c == '!' || c == '?' || c == '。' || c == '\n')
+                        && i + 1 - spokenChars >= 4) cut = i + 1;
+            }
+        }
+        if (cut <= spokenChars) return;
+        String chunk = soFar.substring(spokenChars, cut).trim();
+        spokenChars = cut;
+        if (chunk.isEmpty()) return;
+        streamingSpoke = true;
+        tts.speak(chunk, TextToSpeech.QUEUE_ADD, null, "musedive-reply-" + cut);
+    }
+
+    private void waitSpeechDone() {
+        // TTS initialisation is asynchronous; prewarm plus the turn give it
+        // time, so this short grace is only for very fast failures. If it
+        // never came up, the reply is on screen either way.
+        for (int i = 0; i < 30 && !ttsReady && !cancelled; i++) sleep(20);
         TextToSpeech t = tts;
-        if (t == null || !ttsReady) return; // reply is on screen either way
-        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "musedive-reply");
-        while (!cancelled && t.isSpeaking()) sleep(100);
+        if (t == null || !ttsReady || !streamingSpoke) return;
+        while (!cancelled && t.isSpeaking()) sleep(50);
     }
 
     private static void sleep(long ms) {

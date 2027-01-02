@@ -261,4 +261,43 @@ public class PlanParserTests {
         for (int i = 0; i < count; i++) b.append(unit);
         return b.toString();
     }
+
+    @Test
+    public void waitUntilForms() throws Exception {
+        assertEquals(Collections.singletonList(PilotPlan.Step.waitUntil(
+                        PilotPlan.WaitCondition.TEXT, Arrays.asList("잔액", "Balance"), 60)),
+                steps(plan("WAIT_UNTIL 60 TEXT 잔액 | Balance")));
+        // Seconds optional: default 60. Label words after TEXT are free.
+        assertEquals(Collections.singletonList(PilotPlan.Step.waitUntil(
+                        PilotPlan.WaitCondition.TEXT,
+                        Collections.singletonList("60초 뒤 잔액"), 60)),
+                steps(plan("WAIT_UNTIL TEXT 60초 뒤 잔액")));
+        assertEquals(Collections.singletonList(PilotPlan.Step.waitUntil(
+                        PilotPlan.WaitCondition.PACKAGE,
+                        Collections.singletonList("com.example.bank"), 30)),
+                steps(plan("wait_until 30 package com.example.bank")));
+        assertEquals(Collections.singletonList(PilotPlan.Step.waitUntil(
+                        PilotPlan.WaitCondition.UNLOCKED, null, 45)),
+                steps(plan("WAIT_UNTIL 45 UNLOCKED")));
+        // Round trip through render.
+        PilotPlan p = PilotPlan.parse(plan(
+                "OPEN 은행", "TAP 로그인", "WAIT_UNTIL 60 TEXT 잔액", "SEE 잔액"));
+        assertEquals(p, PilotPlan.parse(PilotPlan.render(p)));
+    }
+
+    @Test
+    public void waitUntilRejectsBadForms() {
+        expectFailure(plan("WAIT_UNTIL"), 2, PilotPlan.Reason.missingArgument);
+        expectFailure(plan("WAIT_UNTIL 60"), 2, PilotPlan.Reason.missingArgument);
+        expectFailure(plan("WAIT_UNTIL 0 TEXT 잔액"), 2, PilotPlan.Reason.badNumber);
+        expectFailure(plan("WAIT_UNTIL 61 TEXT 잔액"), 2, PilotPlan.Reason.badNumber);
+        expectFailure(plan("WAIT_UNTIL TEXT"), 2, PilotPlan.Reason.missingArgument);
+        expectFailure(plan("WAIT_UNTIL PACKAGE bank"), 2, PilotPlan.Reason.badNumber);
+        expectFailure(plan("WAIT_UNTIL PACKAGE com.example.bank extra"), 2,
+                PilotPlan.Reason.badNumber);
+        expectFailure(plan("WAIT_UNTIL UNLOCKED 잔액"), 2,
+                PilotPlan.Reason.unexpectedArgument);
+        expectFailure(plan("WAIT_UNTIL SOMETHING 잔액"), 2,
+                PilotPlan.Reason.missingArgument);
+    }
 }

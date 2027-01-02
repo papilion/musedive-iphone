@@ -121,7 +121,7 @@ sed 's|<manifest |<manifest package="io.github.papilion.musedive" |' \
 "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" \
   --manifest build/AndroidManifest.xml \
   --min-sdk-version 30 --target-sdk-version 34 \
-  --version-code 1 --version-name 0.1.0 \
+  --version-code 325 --version-name 0.3.25 \
   build/res/*.flat
 (cd build/dex && zip -q ../unsigned.apk classes.dex)
 
@@ -133,7 +133,8 @@ if [ ! -f debug.keystore ]; then
     -dname "CN=Android Debug,O=MuseDive,C=KR" >/dev/null 2>&1
 fi
 JAVA_OPTS="-Xmx512m" "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT" build/aligned.apk
+  --key-pass pass:android --v2-signing-enabled true --v3-signing-enabled true --min-sdk-version 24 \
+  --out "$OUT" build/aligned.apk
 
 echo "[6/6] verify"
 JAVA_OPTS="-Xmx512m" "$BT/apksigner" verify --verbose "$OUT" | sed -n '1,6p'

@@ -24,18 +24,25 @@ public class BubbleAvatarTests {
 
     // ---------------------------------------------------------------- bubble
 
-    @Test public void releasedBubbleSnapsToTheNearerEdge() {
-        assertEquals(MARGIN, OverlayBubble.snapX(0, SIZE, 1080, MARGIN));
-        assertEquals(MARGIN, OverlayBubble.snapX(200, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN, OverlayBubble.snapX(700, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN, OverlayBubble.snapX(1080, SIZE, 1080, MARGIN));
-    }
-
-    @Test public void snapDecidesByTheBubbleCentre() {
-        // Centre exactly on the middle goes left; one pixel more goes right.
-        assertEquals(MARGIN, OverlayBubble.snapX(540 - SIZE / 2, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN,
-                OverlayBubble.snapX(541 - SIZE / 2, SIZE, 1080, MARGIN));
+    @Test public void releasedBubbleStaysWhereDropped() {
+        // Free placement: no edge snapping, the middle included. Only the
+        // whole window staying on screen is enforced.
+        int[] p = OverlayBubble.releasedPosition(200, 900, SIZE, SIZE, 1080, 2400);
+        assertEquals(200, p[0]);
+        assertEquals(900, p[1]);
+        p = OverlayBubble.releasedPosition(456, 1116, SIZE, SIZE, 1080, 2400);
+        assertEquals(456, p[0]);   // dead centre stays dead centre
+        assertEquals(1116, p[1]);
+        p = OverlayBubble.releasedPosition(700, 300, SIZE, SIZE, 1080, 2400);
+        assertEquals(700, p[0]);
+        assertEquals(300, p[1]);
+        // Dropped past an edge: pulled back just enough to fit, no margin.
+        p = OverlayBubble.releasedPosition(1080, -50, SIZE, SIZE, 1080, 2400);
+        assertEquals(1080 - SIZE, p[0]);
+        assertEquals(0, p[1]);
+        p = OverlayBubble.releasedPosition(-500, 9999, SIZE, SIZE, 1080, 2400);
+        assertEquals(0, p[0]);
+        assertEquals(2400 - SIZE, p[1]);
     }
 
     @Test public void clampKeepsTheWholeBubbleOnScreen() {
@@ -52,7 +59,9 @@ public class BubbleAvatarTests {
         // centred or pinned, never negative and never off in the weeds.
         assertEquals(10, OverlayBubble.clamp(0, 100, 120, MARGIN));
         assertEquals(0, OverlayBubble.clamp(10, SIZE, 150, MARGIN));
-        assertEquals(MARGIN, OverlayBubble.snapX(0, SIZE, 150, MARGIN));
+        int[] p = OverlayBubble.releasedPosition(0, 0, SIZE, SIZE, 150, 150);
+        assertEquals(0, p[0]);
+        assertEquals(0, p[1]);
     }
 
     @Test public void aTapCanWobbleWithoutBecomingADrag() {

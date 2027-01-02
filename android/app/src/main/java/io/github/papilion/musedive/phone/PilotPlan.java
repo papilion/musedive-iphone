@@ -30,10 +30,18 @@ public final class PilotPlan {
     public static final int MAX_TYPED_LENGTH = 200;
     public static final double MIN_WAIT_SECONDS = 0.2;
     public static final double MAX_WAIT_SECONDS = 5.0;
+    /** WAIT_UNTIL timeout bounds: a user may need a while to reach the
+     *  fingerprint sensor, but the plan cap (90 s) still governs the run. */
+    public static final double MIN_WAIT_UNTIL_SECONDS = 1.0;
+    public static final double MAX_WAIT_UNTIL_SECONDS = 60.0;
+    public static final double DEFAULT_WAIT_UNTIL_SECONDS = 60.0;
 
     public enum Direction { DOWN, UP }
 
-    public enum Verb { HOME, OPEN, TAP, SEE, BACK, SCROLL, WAIT, TYPE, ENTER }
+    public enum Verb { HOME, OPEN, TAP, SEE, BACK, SCROLL, WAIT, WAIT_UNTIL, TYPE, ENTER }
+
+    /** What a WAIT_UNTIL step waits for. */
+    public enum WaitCondition { TEXT, PACKAGE, UNLOCKED }
 
     /** One step. Only the fields the verb uses are set. */
     public static final class Step {
@@ -41,16 +49,23 @@ public final class PilotPlan {
         /** OPEN names / TAP labels / SEE labels, as written; empty otherwise. */
         public final List<String> labels;
         public final Direction direction;   // SCROLL only
-        public final double seconds;        // WAIT only
+        public final double seconds;        // WAIT / WAIT_UNTIL timeout only
         public final String text;           // TYPE only
+        public final WaitCondition condition; // WAIT_UNTIL only
 
         private Step(Verb verb, List<String> labels, Direction direction, double seconds, String text) {
+            this(verb, labels, direction, seconds, text, null);
+        }
+
+        private Step(Verb verb, List<String> labels, Direction direction, double seconds,
+                     String text, WaitCondition condition) {
             this.verb = verb;
             this.labels = labels == null ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(labels));
             this.direction = direction;
             this.seconds = seconds;
             this.text = text;
+            this.condition = condition;
         }
 
         public static Step of(Verb verb) { return new Step(verb, null, null, 0, null); }
@@ -58,21 +73,26 @@ public final class PilotPlan {
         public static Step labelled(Verb verb, String... labels) { return labelled(verb, Arrays.asList(labels)); }
         public static Step scroll(Direction d) { return new Step(Verb.SCROLL, null, d, 0, null); }
         public static Step waitSeconds(double s) { return new Step(Verb.WAIT, null, null, s, null); }
+        public static Step waitUntil(WaitCondition c, List<String> labels, double s) {
+            return new Step(Verb.WAIT_UNTIL, labels, null, s, null, c);
+        }
         public static Step type(String t) { return new Step(Verb.TYPE, null, null, 0, t); }
 
         @Override public boolean equals(Object o) {
             if (!(o instanceof Step)) return false;
             Step s = (Step) o;
             return verb == s.verb && labels.equals(s.labels) && direction == s.direction
-                    && Double.compare(seconds, s.seconds) == 0 && Objects.equals(text, s.text);
+                    && Double.compare(seconds, s.seconds) == 0 && Objects.equals(text, s.text)
+                    && condition == s.condition;
         }
 
-        @Override public int hashCode() { return Objects.hash(verb, labels, direction, seconds, text); }
+        @Override public int hashCode() { return Objects.hash(verb, labels, direction, seconds, text, condition); }
 
         @Override public String toString() {
             return "Step(" + verb + (labels.isEmpty() ? "" : " " + labels)
                     + (direction != null ? " " + direction : "")
-                    + (verb == Verb.WAIT ? " " + seconds : "")
+                    + (verb == Verb.WAIT || verb == Verb.WAIT_UNTIL ? " " + seconds : "")
+                    + (condition != null ? " " + condition : "")
                     + (text != null ? " \"" + text + "\"" : "") + ")";
         }
     }
@@ -252,6 +272,8 @@ public final class PilotPlan {
                 return Step.scroll(direction(line));
             case WAIT:
                 return Step.waitSeconds(seconds(line));
+            case WAIT_UNTIL:
+                return waitUntilStep(line);
             case TYPE:
                 return Step.type(typedText(line));
             default:
@@ -312,6 +334,77 @@ public final class PilotPlan {
         for (String part : parts) {
             if (part.isEmpty()) return false;
             for (int i = 0; i < part.length(); i++) if (!isAsciiDigit(part.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    /**
+     * WAIT_UNTIL [seconds] TEXT label | alt | ...
+     * WAIT_UNTIL [seconds] PACKAGE com.example.app
+     * WAIT_UNTIL [seconds] UNLOCKED
+     *
+     * The seconds come first so a label may contain any words (including
+     * numbers) after TEXT. Without seconds the timeout is the default
+     * (60 s); the plan's own 90 s cap still bounds the whole run. This is
+     * the biometric hand-off: the step holds the phone.run call open while
+     * the user authenticates, then the following steps continue in the
+     * same run instead of the agent's turn ending on the lock screen.
+     */
+    private static Step waitUntilStep(Line line) throws ParseError {
+        String rest = line.argument;
+        if (rest.isEmpty()) throw line.error(Reason.missingArgument);
+        double timeout = DEFAULT_WAIT_UNTIL_SECONDS;
+        String first = firstWord(rest);
+        if (isPlainDecimal(first)) {
+            timeout = Double.parseDouble(first);
+            if (timeout < MIN_WAIT_UNTIL_SECONDS || timeout > MAX_WAIT_UNTIL_SECONDS) {
+                throw line.error(Reason.badNumber);
+            }
+            rest = trimmed(rest.substring(first.length()));
+            if (rest.isEmpty()) throw line.error(Reason.missingArgument);
+            first = firstWord(rest);
+        }
+        String kind = keyword(first);
+        String tail = trimmed(rest.substring(first.length()));
+        switch (kind) {
+            case "text": {
+                if (tail.isEmpty()) throw line.error(Reason.missingArgument);
+                Line fake = new Line(line.number, "see " + tail);
+                return Step.waitUntil(WaitCondition.TEXT, alternatives(fake), timeout);
+            }
+            case "package": {
+                if (tail.isEmpty()) throw line.error(Reason.missingArgument);
+                if (!isPackageName(tail)) throw line.error(Reason.badNumber);
+                return Step.waitUntil(WaitCondition.PACKAGE,
+                        Collections.singletonList(tail), timeout);
+            }
+            case "unlocked":
+                if (!tail.isEmpty()) throw line.error(Reason.unexpectedArgument);
+                return Step.waitUntil(WaitCondition.UNLOCKED, null, timeout);
+            default:
+                throw line.error(Reason.missingArgument);
+        }
+    }
+
+    private static String firstWord(String s) {
+        int i = 0;
+        while (i < s.length() && !isWhitespace(s.codePointAt(i))) {
+            i += Character.charCount(s.codePointAt(i));
+        }
+        return s.substring(0, i);
+    }
+
+    /** A dotted package name: segments of letters/digits/underscore, no leading digit. */
+    static boolean isPackageName(String s) {
+        if (s.length() < 3 || s.length() > 255) return false;
+        String[] parts = s.split("\\.", -1);
+        if (parts.length < 2) return false;
+        for (String part : parts) {
+            if (part.isEmpty() || isAsciiDigit(part.charAt(0))) return false;
+            for (int i = 0; i < part.length(); i++) {
+                char c = part.charAt(i);
+                if (!isAsciiLetter(c) && !isAsciiDigit(c) && c != '_') return false;
+            }
         }
         return true;
     }
@@ -392,6 +485,11 @@ public final class PilotPlan {
                 return "SCROLL " + step.direction.name();
             case WAIT:
                 return "WAIT " + decimal(step.seconds);
+            case WAIT_UNTIL: {
+                String head = "WAIT_UNTIL " + decimal(step.seconds) + " " + step.condition.name();
+                return step.labels.isEmpty() ? head
+                        : head + " " + String.join(" | ", step.labels);
+            }
             case TYPE:
                 // Always quoted: outer spaces would not survive parse otherwise.
                 return "TYPE \"" + step.text + "\"";
