@@ -142,11 +142,20 @@ public final class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ home
 
+    private String versionName() {
+        try {
+            String name = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (name != null && !name.isEmpty()) return name;
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return "?";
+    }
+
     private void showHome() {
         screen = "home";
         bleView = null;
         LinearLayout col = Ui.column(this);
-        col.addView(Ui.monoLabel(this, "musedive android 0.1.0"));
+        col.addView(Ui.monoLabel(this, "musedive android " + versionName()));
         col.addView(Ui.title(this, "MuseDive"), Ui.row(this, 4));
 
         LinearLayout display = new LinearLayout(this);
@@ -187,7 +196,9 @@ public final class MainActivity extends Activity {
 
         col.addView(Ui.checkRow(this, 1, paired,
                 s("Muse 연결", "Connect Muse"),
-                paired ? s("연결됨: ", "Paired: ") + bridge.nodeId()
+                paired ? s(PilotService.connected() ? "연결됨: " : "페어링됨 (연결 중): ",
+                        PilotService.connected() ? "Connected: " : "Paired (connecting): ")
+                        + bridge.nodeId()
                         : s("Muse가 말을 듣고 이 폰에서 할 일을 정합니다. 페어링 QR을 스캔하거나, JSON을 가져오거나, 다른 폰으로 블루투스 페어링하세요.",
                             "Scan a pairing QR, import pairing JSON, or pair over Bluetooth with a second phone."),
                 s("페어링 열기", "Open pairing"), v -> showPairing()), Ui.row(this, 8));
@@ -392,7 +403,10 @@ public final class MainActivity extends Activity {
         String node = b != null && b.isPaired() ? "\n" + b.nodeId() : "";
         String last = AppState.lastCommand == null || AppState.lastCommand.isEmpty()
                 ? "" : "\n" + s("마지막 명령: ", "last: ") + AppState.lastCommand;
-        statusView.setText(head + "\n" + PilotService.statusText() + node + last);
+        // Tap-ring diagnostics on the home screen: the ring failed to show
+        // twice in the field with no way to see why without adb.
+        String tap = "\n" + s("탭 표시: ", "tap ring: ") + TapIndicator.lastResult();
+        statusView.setText(head + "\n" + PilotService.statusText() + node + last + tap);
         if (avatarView != null) avatarView.setMood(PilotService.currentMood());
         if (armButton != null) {
             boolean armed = AppState.isArmed();
@@ -482,7 +496,7 @@ public final class MainActivity extends Activity {
         LinearLayout col = subScreen("pairing", s("Muse 연결", "Connect Muse"));
         MuseBridge bridge = PilotService.ensureBridge(this);
         TextView note = Ui.caption(this, bridge.isPaired()
-                ? s("이미 연결돼 있습니다: ", "Already paired: ") + bridge.nodeId()
+                ? s("이미 페어링돼 있습니다: ", "Already paired: ") + bridge.nodeId()
                 : s("세 가지 길이 있습니다. 페어링 QR을 스캔하거나, PC에서 한 번 페어링해 만든 JSON을 가져오거나, Muse 앱이 있는 다른 폰으로 블루투스 페어링하세요. 이 폰 혼자서는 자기 자신과 페어링할 수 없습니다.",
                         "Scan a pairing QR, import pairing JSON made on a PC, or pair over Bluetooth with a second phone. This phone cannot pair with itself."));
         col.addView(note, Ui.row(this, 8));

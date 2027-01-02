@@ -97,6 +97,16 @@ public final class PilotService extends Service {
     private static volatile String talkHeard = "";
     private static volatile String talkReply = "";
     private static volatile Runnable voiceUi;
+    /**
+     * A bubble tap started a call that has not been admitted yet. If the
+     * server refuses it (404 and friends) the tap falls back to a voice note
+     * instead of leaving the user talking to a dead bubble; admission or any
+     * terminal state consumes the flag, so one tap falls back at most once.
+     */
+    private static volatile boolean bubbleCallPending;
+    private static volatile boolean bubbleCallAdmitted;
+    /** Shown in the notification while a fallback note runs, then cleared. */
+    private static volatile String fallbackNotice = "";
 
     private PowerManager.WakeLock wakeLock;
 
@@ -120,10 +130,21 @@ public final class PilotService extends Service {
             call.setListener(new RealtimeCall.Listener() {
                 @Override public void onCallState(RealtimeCall.State s, String detail) {
                     callDetail = detail == null ? "" : detail;
+                    if (s == RealtimeCall.State.IN_CALL || s == RealtimeCall.State.SPEAKING) {
+                        bubbleCallAdmitted = true;
+                        bubbleCallPending = false;
+                    }
+                    boolean fallBack = VoiceBadge.shouldFallBack(
+                            bubbleCallPending, bubbleCallAdmitted, s);
+                    if (s == RealtimeCall.State.ERROR || s == RealtimeCall.State.ENDED) {
+                        bubbleCallPending = false;
+                        bubbleCallAdmitted = false;
+                    }
                     refreshMood();
                     PilotService svc = instance;
                     if (svc != null) svc.refreshNotification();
                     notifyVoiceUi();
+                    if (fallBack) startFallbackNote();
                 }
                 @Override public void onTranscript(String who, String text) {
                     if ("muse".equals(who)) callMuseText = text;
@@ -135,12 +156,18 @@ public final class PilotService extends Service {
             talker.setListener(new TalkController.Listener() {
                 @Override public void onPhase(TalkController.Phase p, String status) {
                     talkStatus = status == null ? "" : status;
+                    if (p == TalkController.Phase.IDLE) fallbackNotice = "";
                     refreshMood();
+                    PilotService svc = instance;
+                    if (svc != null) svc.refreshNotification();
                     notifyVoiceUi();
                 }
                 @Override public void onHeard(String text) { talkHeard = text; notifyVoiceUi(); }
                 @Override public void onReply(String text) { talkReply = text; notifyVoiceUi(); }
-                @Override public void onLevel(double level) { }
+                @Override public void onLevel(double level) {
+                    OverlayBubble b = bubble;
+                    if (b != null) b.setLevel(level);
+                }
             });
             bubble = new OverlayBubble(app, new OverlayBubble.Actions() {
                 @Override public void onTap() { bubbleTap(); }
@@ -177,11 +204,15 @@ public final class PilotService extends Service {
 
     public static void noteCallDetail(String s) {
         callDetail = s == null ? "" : s;
+        PilotService svc = instance;
+        if (svc != null) svc.refreshNotification();
         notifyVoiceUi();
     }
 
     public static void noteTalkStatus(String s) {
         talkStatus = s == null ? "" : s;
+        PilotService svc = instance;
+        if (svc != null) svc.refreshNotification();
         notifyVoiceUi();
     }
 
@@ -204,6 +235,9 @@ public final class PilotService extends Service {
         refreshMood();
         try {
             return c.handle(command, params);
+        } catch (Throwable e) {
+            return Json.obj("ok", false,
+                    "error", "command failed (" + e.getClass().getSimpleName() + ")");
         } finally {
             working.decrementAndGet();
             refreshMood();
@@ -257,7 +291,15 @@ public final class PilotService extends Service {
         OverlayBubble b = bubble;
         if (b == null) return;
         b.setMood(currentMood());
+        b.setVoiceBadge(currentBadge());
         b.setTouchThrough(working.get() > 0);
+    }
+
+    /** The voice stage the bubble ring/label and notification icon paint. */
+    static VoiceBadge currentBadge() {
+        RealtimeCall c = call;
+        TalkController t = talker;
+        return VoiceBadge.of(c == null ? null : c.state(), t == null ? null : t.phase());
     }
 
     // ---------------------------------------------------------------- voice
@@ -303,6 +345,8 @@ public final class PilotService extends Service {
         talkHeard = "";
         talkReply = "";
         claimMicrophoneForeground();
+        TalkController t = talker;
+        if (t != null) t.prewarm();
     }
 
     /**
@@ -329,6 +373,13 @@ public final class PilotService extends Service {
             call.end();
             return;
         }
+        if (talker != null && talker.busy()) {
+            // Same as the talk button: listening finishes and sends, any
+            // other phase cancels. This is also how a fallback note is ended
+            // from the bubble that started it.
+            talker.talk();
+            return;
+        }
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED || !bridge.isPaired()) {
             // A service cannot ask for a runtime permission or show pairing.
@@ -338,8 +389,36 @@ public final class PilotService extends Service {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
             return;
         }
+        bubbleCallPending = true;
+        bubbleCallAdmitted = false;
         String refusal = startCall(ctx);
-        if (refusal != null) noteStatus(refusal);
+        if (refusal != null) {
+            bubbleCallPending = false;
+            noteStatus(refusal);
+        }
+    }
+
+    /**
+     * The bubble's call was refused before admission: say so, and listen as
+     * a voice note instead, so the tap still does what the user meant. Runs
+     * once per tap (the pending flag is already consumed); a note that then
+     * fails reports its own reason and never re-triggers a call.
+     */
+    private static void startFallbackNote() {
+        Context ctx = appCtx;
+        if (ctx == null || talker == null || talker.busy()) return;
+        if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED || !bridge.isPaired()) {
+            noteTalkStatus("통화가 거부됐고, 음성 노트도 시작할 수 없습니다. "
+                    + "앱에서 마이크 권한과 페어링을 확인해 주세요.");
+            return;
+        }
+        fallbackNotice = "통화가 거부되어 음성 노트로 전환했습니다.";
+        prepareVoiceNote();
+        talker.talk();
+        PilotService svc = instance;
+        if (svc != null) svc.refreshNotification();
+        notifyVoiceUi();
     }
 
     // --------------------------------------------------------------- bubble
@@ -361,6 +440,52 @@ public final class PilotService extends Service {
     public static boolean bubbleShowing() {
         OverlayBubble b = bubble;
         return b != null && b.showing();
+    }
+
+    /**
+     * Bubble + overlay-permission state for device.health. Separates the
+     * three facts that were conflated while the tap ring stayed
+     * invisible: the setting is on, the system permission is granted
+     * (Settings.canDrawOverlays), and the bubble window is really added
+     * and attached.
+     */
+    public static Map<String, Object> bubbleDiagnostics(Context ctx) {
+        OverlayBubble b = bubble;
+        Map<String, Object> m = b == null ? Json.obj() : b.diagnostics();
+        m.put("bubble_object", b != null);
+        m.put("enabled", ctx != null && bubbleEnabled(ctx));
+        m.put("armed", AppState.isArmed());
+        if (ctx != null && b == null) {
+            m.put("can_draw_overlays", OverlayBubble.canDraw(ctx));
+        }
+        return m;
+    }
+
+    /**
+     * Show the tap indicator inside the bubble's own window. Main thread
+     * only. Returns a record ending in "ok", or why the bubble could not
+     * host it (caller then falls back to its own window).
+     */
+    public static String showTapIndicatorInBubble(int x, int y, long holdMs,
+                                                  Runnable onRemoved) {
+        OverlayBubble b = bubble;
+        if (b == null) return "no bubble object";
+        return b.showTapIndicator(x, y, holdMs, onRemoved);
+    }
+
+    /**
+     * Live scroll status on the bubble, in place (direction badge + ring).
+     * Any thread, asynchronous: the scroll step pays ~0 ms for it.
+     * Refcounted in the bubble; pair every show with a hide.
+     */
+    public static void showScrollIndicator(boolean down) {
+        OverlayBubble b = bubble;
+        if (b != null) b.showScrollIndicator(down);
+    }
+
+    public static void hideScrollIndicator() {
+        OverlayBubble b = bubble;
+        if (b != null) b.hideScrollIndicator();
     }
 
     /** Show or hide to match setting + armed + permission. Main thread only
@@ -448,6 +573,9 @@ public final class PilotService extends Service {
      * design - stop must not wait on a network round trip to disarm.
      */
     private static void endVoiceAndBubble() {
+        bubbleCallPending = false;
+        bubbleCallAdmitted = false;
+        fallbackNotice = "";
         if (call != null) call.end();
         if (talker != null && talker.busy()) talker.cancel();
         if (bubble != null) bubble.hide();
@@ -514,10 +642,19 @@ public final class PilotService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         String last = AppState.lastCommand;
         String text = statusText + (last == null || last.isEmpty() ? "" : "  ·  " + last);
-        RealtimeCall c = call;
-        if (c != null && c.active() && !callDetail.isEmpty()) text = callDetail + "  ·  " + text;
+        // Voice state leads, active or not: a listening note, a connecting
+        // call and a refusal with its reason must all be readable here,
+        // because this notification is the surface that is always up.
+        String voice = voiceLine();
+        if (!voice.isEmpty()) text = voice + "  ·  " + text;
+        VoiceBadge badge = currentBadge();
+        int iconColor = badge != VoiceBadge.NONE ? badge.color
+                : (connected ? 0xFF31C66B : 0xFFFF5B14);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(dotIcon(connected ? 0xFF31C66B : 0xFFFF5B14))
+                .setSmallIcon(dotIcon(iconColor))
+                .setColor(iconColor)
+                .setBadgeIconType(Notification.BADGE_ICON_SMALL)
+                .setNumber(badge == VoiceBadge.ERROR ? 1 : 0)
                 .setContentTitle(AppState.isArmed() ? "MuseDive 대기 중" : "MuseDive")
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
@@ -527,6 +664,25 @@ public final class PilotService extends Service {
                 .setContentIntent(openPi)
                 .addAction(new Notification.Action.Builder(dotIcon(0xFFF03A2E), "정지", stopPi).build())
                 .build();
+    }
+
+    /**
+     * The voice line for the notification: whichever path is live, else the
+     * last failure reason from either path. A fallback notice rides in front
+     * while its note runs, so the switch is explained where it is seen.
+     */
+    private static String voiceLine() {
+        String line = "";
+        TalkController t = talker;
+        RealtimeCall c = call;
+        if (t != null && t.busy() && !talkStatus.isEmpty()) line = talkStatus;
+        else if (c != null && c.active() && !callDetail.isEmpty()) line = callDetail;
+        else if (!callDetail.isEmpty()) line = callDetail;
+        else if (!talkStatus.isEmpty()) line = talkStatus;
+        if (!fallbackNotice.isEmpty()) {
+            line = line.isEmpty() ? fallbackNotice : fallbackNotice + " " + line;
+        }
+        return line;
     }
 
     /** Small lamp icon drawn in code — no R references, no copied artwork. */

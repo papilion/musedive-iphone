@@ -157,6 +157,12 @@ public final class RealtimeCall {
         Call(MuseBridge bridge) { this.bridge = bridge; }
 
         void run() {
+            // Open the audio devices while the connection/admission runs:
+            // device init was serial time between SESSION and first mic
+            // frame. Recording/playback threads still start only on ready.
+            Thread prewarm = new Thread(this::prepareAudio, "musedive-call-prewarm");
+            prewarm.setDaemon(true);
+            prewarm.start();
             try {
                 try {
                     conn = bridge.openVoiceConnection();
@@ -407,11 +413,37 @@ public final class RealtimeCall {
 
         // ---- audio devices ----
 
+        private volatile boolean audioPrepared;
+        private volatile String audioError;
+
+        private synchronized void prepareAudio() {
+            if (audioPrepared) return;
+            audioPrepared = true;
+            buildAudio();
+        }
+
         private boolean startAudio() {
+            prepareAudio();
+            if (audioError != null) { fatal = audioError; return false; }
+            if (record == null || track == null) {
+                fatal = "마이크를 열지 못했습니다. 마이크 권한과 다른 앱의 사용 여부를 확인해 주세요.";
+                return false;
+            }
+            track.play();
+            Thread play = new Thread(this::playLoop, "musedive-call-play");
+            play.setDaemon(true);
+            play.start();
+            Thread mic = new Thread(this::micLoop, "musedive-call-mic");
+            mic.setDaemon(true);
+            mic.start();
+            return true;
+        }
+
+        private void buildAudio() {
             int rate = RealtimeProtocol.SAMPLE_RATE;
             int inMin = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT);
-            if (inMin <= 0) { fatal = "이 기기에서 24kHz 녹음을 열 수 없습니다." + NOTE_HINT; return false; }
+            if (inMin <= 0) { audioError = "이 기기에서 24kHz 녹음을 열 수 없습니다." + NOTE_HINT; return; }
             for (int source : new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     MediaRecorder.AudioSource.MIC}) {
                 try {
@@ -423,8 +455,8 @@ public final class RealtimeCall {
                 } catch (Exception ignored) { }   // includes a missing permission
             }
             if (record == null) {
-                fatal = "마이크를 열지 못했습니다. 마이크 권한과 다른 앱의 사용 여부를 확인해 주세요.";
-                return false;
+                audioError = "마이크를 열지 못했습니다. 마이크 권한과 다른 앱의 사용 여부를 확인해 주세요.";
+                return;
             }
             // Best-effort only: half-duplex gating is the echo protection.
             try {
@@ -451,29 +483,25 @@ public final class RealtimeCall {
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .build())
-                        .setBufferSizeInBytes(Math.max(outMin, rate))   // at least 0.5 s
+                        // Low-latency path, minimum buffer: the old 0.5 s
+                        // floor queued reply audio behind itself.
+                        .setBufferSizeInBytes(outMin)
                         .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build();
                 if (track.getState() != AudioTrack.STATE_INITIALIZED) throw new IllegalStateException();
-                track.play();
             } catch (Exception e) {
-                fatal = "스피커를 열지 못했습니다." + NOTE_HINT;
-                return false;
+                audioError = "스피커를 열지 못했습니다." + NOTE_HINT;
             }
-            Thread play = new Thread(this::playLoop, "musedive-call-play");
-            play.setDaemon(true);
-            play.start();
-            Thread mic = new Thread(this::micLoop, "musedive-call-mic");
-            mic.setDaemon(true);
-            mic.start();
-            return true;
         }
 
         private void micLoop() {
             AudioRecord r = record;
             try {
                 r.startRecording();
-                byte[] frame = new byte[RealtimeProtocol.FRAME_BYTES];
+                // 20 ms frames (protocol allows up to 40): halves the
+                // capture-to-wire quantisation, same audio.
+                byte[] frame = new byte[RealtimeProtocol.FRAME_BYTES / 2];
                 while (!closed && !userEnded && fatal == null && endedDetail == null) {
                     int got = 0;
                     while (got < frame.length) {
@@ -528,7 +556,7 @@ public final class RealtimeCall {
             }
         }
 
-        private void stopMicrophone() {
+        private synchronized void stopMicrophone() {
             AudioRecord r = record;
             record = null;
             if (r != null) {
@@ -539,7 +567,7 @@ public final class RealtimeCall {
             if (suppressor != null) { suppressor.release(); suppressor = null; }
         }
 
-        private void stopPlayback() {
+        private synchronized void stopPlayback() {
             playback.clear();
             playbackBytes.set(0);
             AudioTrack t = track;

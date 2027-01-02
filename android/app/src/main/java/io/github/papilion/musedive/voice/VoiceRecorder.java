@@ -11,11 +11,13 @@ import java.util.List;
 /**
  * One spoken turn: 16 kHz mono PCM16 from the microphone.
  *
- * <p>Turn-ending rules match upstream's VoiceEndDetector exactly (they are protocol-ish
- * behaviour, not decoration): a 0.1 s block whose mean absolute level is at least 700 of
- * 32768 counts as speech; the turn ends after 1.2 s of quiet following speech, or at
- * 20 s total. Room noise sits far below 700 on the phones upstream measured; Android
- * microphone gain varies by device, so this threshold is on the unverified list.
+ * <p>Turn-ending: a 20 ms block whose mean absolute level is at least 700 of
+ * 32768 counts as speech. Accuracy first: the turn ends after 1.2 s of quiet
+ * following speech, or 0.8 s of deep silence (level under 200, far below any
+ * speech tail) — the 1.2 s wait was the largest slice of voice-note latency,
+ * and only unambiguous silence is allowed to shorten it. Leading/trailing
+ * silence is trimmed to a 0.25 s roll before sending, so upload and STT do
+ * not chew on seconds of nothing; speech itself is never cut.
  *
  * <p>{@link #record()} blocks; call it off the UI thread. {@link #stop()} ends the turn
  * early with whatever was captured, {@link #cancel()} discards it.
@@ -25,10 +27,12 @@ public final class VoiceRecorder {
     public static final int RATE = 16000;
     public static final double SPEECH_LEVEL = 700.0;
     public static final double QUIET_SECONDS = 1.2;
+    public static final double DEEP_SILENCE_LEVEL = 200.0;
+    public static final double DEEP_QUIET_SECONDS = 0.8;
     public static final double MAX_SECONDS = 20.0;
 
-    /** 0.1 s per block, as upstream. */
-    private static final int BLOCK = RATE / 10;
+    /** 20 ms per block: endpoint detection is not quantised to 100 ms. */
+    private static final int BLOCK = RATE / 50;
 
     public interface LevelListener {
         /** Live input level, 0..1 (upstream scales mean-abs by 6000). */
@@ -91,9 +95,12 @@ public final class VoiceRecorder {
             return null;
         }
         List<short[]> blocks = new ArrayList<>();
+        List<Double> levels = new ArrayList<>();
         boolean heard = false;
         double quiet = 0.0;
+        double deepQuiet = 0.0;
         double total = 0.0;
+        long lastLevelAt = 0;
         try {
             rec.startRecording();
             short[] buf = new short[BLOCK];
@@ -114,15 +121,23 @@ public final class VoiceRecorder {
                 double sum = 0.0;
                 for (short s : block) sum += Math.abs((double) s);
                 double level = sum / got;
-                LevelListener l = levelListener;
-                if (l != null) l.onLevel(Math.min(1.0, level / 6000.0));
+                levels.add(level);
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastLevelAt >= 60) {
+                    lastLevelAt = nowMs;
+                    LevelListener l = levelListener;
+                    if (l != null) l.onLevel(Math.min(1.0, level / 6000.0));
+                }
                 if (level >= SPEECH_LEVEL) {
                     heard = true;
                     quiet = 0.0;
+                    deepQuiet = 0.0;
                 } else if (heard) {
                     quiet += seconds;
+                    deepQuiet = level < DEEP_SILENCE_LEVEL ? deepQuiet + seconds : 0.0;
                 }
-                if (total >= MAX_SECONDS || (heard && quiet >= QUIET_SECONDS)) break;
+                if (total >= MAX_SECONDS || (heard && (quiet >= QUIET_SECONDS
+                        || deepQuiet >= DEEP_QUIET_SECONDS))) break;
                 // No speech at all: upstream still waits out maxSeconds. Keep that,
                 // but the caller can stop() from the UI at any time.
             }
@@ -134,13 +149,25 @@ public final class VoiceRecorder {
             LevelListener l = levelListener;
             if (l != null) l.onLevel(0.0);
         }
+        // Trim silence outside the speech span, keeping a 0.25 s roll on
+        // both sides so word onsets/tails survive intact.
+        int first = -1, last = -1;
+        for (int i = 0; i < levels.size(); i++) {
+            if (levels.get(i) >= SPEECH_LEVEL) { if (first < 0) first = i; last = i; }
+        }
+        int from = 0, to = blocks.size();
+        if (first >= 0) {
+            int roll = (int) Math.round(0.25 * RATE / BLOCK);
+            from = Math.max(0, first - roll);
+            to = Math.min(blocks.size(), last + 1 + roll);
+        }
         int len = 0;
-        for (short[] b : blocks) len += b.length;
+        for (int i = from; i < to; i++) len += blocks.get(i).length;
         short[] pcm = new short[len];
         int at = 0;
-        for (short[] b : blocks) {
-            System.arraycopy(b, 0, pcm, at, b.length);
-            at += b.length;
+        for (int i = from; i < to; i++) {
+            System.arraycopy(blocks.get(i), 0, pcm, at, blocks.get(i).length);
+            at += blocks.get(i).length;
         }
         return new Result(pcm, heard, cancelRequested);
     }
