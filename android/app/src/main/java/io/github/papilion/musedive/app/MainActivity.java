@@ -2,6 +2,7 @@ package io.github.papilion.musedive.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
@@ -27,6 +28,7 @@ import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
@@ -38,7 +40,9 @@ import io.github.papilion.musedive.core.AppPolicyStore;
 import io.github.papilion.musedive.core.AppState;
 import io.github.papilion.musedive.core.Json;
 import io.github.papilion.musedive.phone.MuseDiveAccessibilityService;
+import io.github.papilion.musedive.phone.TouchIndicator;
 import io.github.papilion.musedive.protocol.MuseBridge;
+import io.github.papilion.musedive.protocol.PairingExport;
 import io.github.papilion.musedive.voice.RealtimeCall;
 import io.github.papilion.musedive.voice.TalkController;
 
@@ -68,6 +72,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_FILE = 41;
     private static final int REQ_PERMS = 42;
     private static final int REQ_QR = 43;
+    private static final int REQ_EXPORT = 44;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private String screen = "home";
@@ -79,6 +84,7 @@ public final class MainActivity extends Activity {
     private PixelAvatar avatarView;
     private TextView bleView;
     private TextView pairingNote;
+    private TextView exportNote;
     private BlePairingServer ble;
     private boolean talkWhenReady;
     /** A system settings screen was opened; rebuild home once on return, so the
@@ -254,9 +260,9 @@ public final class MainActivity extends Activity {
         head.setTextColor(canDraw && enabled ? 0xFF21854D : Ui.ink(this));
         box.addView(head);
         box.addView(Ui.caption(this, s(
-                "대기 중에만 다른 앱 위에 아바타가 떠 있습니다. 누르면 실시간 통화 시작·종료, 길게 누르면 정지입니다. Muse가 폰을 조작하는 동안에는 터치가 통과해 조작을 가리지 않습니다. 없어도 상시 알림으로 정지할 수 있습니다."
+                "대기 중에만 다른 앱 위에 아바타가 떠 있습니다. 누르면 실시간 통화 시작·종료, 길게 누르면 정지입니다. 끌면 놓은 자리에 그대로 있고(화면 밖으로만 안 나갑니다) 자리를 기억합니다. Muse가 폰을 조작하는 동안에는 터치가 통과해 조작을 가리지 않습니다. 없어도 상시 알림으로 정지할 수 있습니다."
                         + (canDraw ? "" : " 시스템의 \"다른 앱 위에 표시\" 허용이 필요합니다."),
-                "The avatar floats over other apps only while waiting. Tap for the realtime call, long-press to stop. While Muse is operating the phone it lets touches through. The persistent notification stops everything either way."
+                "The avatar floats over other apps only while waiting. Tap for the realtime call, long-press to stop. Drag it and it stays where you put it - only kept on screen - and remembers the place. While Muse is operating the phone it lets touches through. The persistent notification stops everything either way."
                         + (canDraw ? "" : " Needs the system \"display over other apps\" permission."))),
                 Ui.row(this, 4));
         if (!canDraw) {
@@ -272,6 +278,20 @@ public final class MainActivity extends Activity {
                     PilotService.setBubbleEnabled(this, !PilotService.bubbleEnabled(this));
                     showHome();
                 }), Ui.row(this, 8));
+
+        // Same row, same permission, separate switch: the ring is worth
+        // having even with the bubble off, and the bubble without the ring.
+        Switch touches = new Switch(this);
+        touches.setText(s("클릭 표시 (기본 켜짐)", "Show taps (on by default)"));
+        touches.setTextSize(15);
+        touches.setTextColor(Ui.ink(this));
+        touches.setChecked(TouchIndicator.enabled(this));
+        touches.setOnCheckedChangeListener((v, on) -> TouchIndicator.setEnabled(this, on));
+        box.addView(touches, Ui.row(this, 10));
+        box.addView(Ui.caption(this, s(
+                "Muse가 누르거나 길게 누르거나 스와이프하면 그 자리에 잠깐 동그라미가, 스와이프·스크롤은 경로가 뜹니다. 라벨로 누른 것도 표시됩니다. 터치는 그대로 통과해 조작을 방해하지 않고, 스크린샷 전에 지워져 사진에는 안 남습니다. 버블을 꺼도 \"다른 앱 위에 표시\" 권한만 있으면 보이며, 권한이 없으면 조용히 생략되고 조작은 그대로 됩니다.",
+                "A ring where Muse taps or long-presses, the path for a swipe or scroll, label taps included. Touches pass straight through it, it is cleared before any screenshot, and it works with the bubble off as long as \"display over other apps\" is allowed. Without that permission it is silently skipped and operation carries on.")),
+                Ui.row(this, 4));
         return box;
     }
 
@@ -536,6 +556,7 @@ public final class MainActivity extends Activity {
         callButton = null;
         avatarView = null;
         pairingNote = null;
+        exportNote = null;
         LinearLayout col = Ui.column(this);
         col.addView(Ui.button(this, s("← 돌아가기", "← Back"), v -> showHome()));
         col.addView(Ui.title(this, title), Ui.row(this, 16));
@@ -622,6 +643,15 @@ public final class MainActivity extends Activity {
                 Ui.row(this, 8));
 
         if (bridge.isPaired()) {
+            col.addView(Ui.monoLabel(this, "04 export"), Ui.row(this, 24));
+            col.addView(Ui.caption(this, s(
+                    "지금 페어링을 JSON 파일로 저장해 재설치 뒤 \"파일에서 가져오기\"로 되돌릴 수 있습니다. 파일에는 자격증명이 평문으로 들어 있으니, 누르면 먼저 경고를 확인합니다. 이 화면에서 직접 누를 때만 되고, Muse 명령으로는 내보낼 수 없습니다.",
+                    "Save the current pairing as a JSON file so a reinstall can restore it with \"Import from file\". The file holds plaintext credentials, so a warning comes first. Only a press on this screen can do it; no Muse command can export it.")),
+                    Ui.row(this, 8));
+            exportNote = Ui.caption(this, "");
+            col.addView(Ui.button(this, s("페어링 JSON 내보내기", "Export pairing JSON"),
+                    v -> confirmPairingExport()), Ui.row(this, 8));
+            col.addView(exportNote, Ui.row(this, 8));
             col.addView(Ui.stopButton(this, s("페어링 지우기", "Forget pairing"), v -> {
                 PilotService.stop(this);
                 PilotService.ensureBridge(this).forget();
@@ -631,8 +661,55 @@ public final class MainActivity extends Activity {
         setContentView(Ui.screen(this, col));
     }
 
+    /** Credential warning first; the JSON itself is read only after the
+     *  user has picked a destination, so plaintext is never held while a
+     *  picker sits open, and it is never shown, copied or logged. */
+    private void confirmPairingExport() {
+        new AlertDialog.Builder(this)
+                .setTitle(s("자격증명 파일입니다", "This file is a credential"))
+                .setMessage(s(
+                        "저장할 JSON에는 이 기기의 페어링 토큰이 평문으로 들어 있습니다. 파일을 가진 사람은 토큰이 바뀌거나 기기가 제거될 때까지 이 기기처럼 행동할 수 있습니다.\n\n안전한 곳에만 저장하고, 메일·메신저·공유 클라우드로 보내지 말고, 가져온 뒤에는 사본을 지우세요. 내보낸 뒤 이 앱이 토큰을 갱신하면 파일이 낡아 가져오기가 실패할 수 있으니, 재설치 직전에 내보내는 것이 좋습니다.",
+                        "The JSON holds this device's pairing tokens in plaintext. Whoever has the file can act as this device until the tokens rotate or the device is removed.\n\nStore it somewhere safe, do not send it by mail, messenger or shared cloud, and delete copies after importing. If this app refreshes its tokens after the export the file can go stale, so export right before reinstalling."))
+                .setNegativeButton(s("취소", "Cancel"), null)
+                .setPositiveButton(s("이해했고 저장", "I understand, save"), (d, w) -> {
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType(PairingExport.MIME_TYPE)
+                            .putExtra(Intent.EXTRA_TITLE, PairingExport.FILE_NAME);
+                    startActivityForResult(i, REQ_EXPORT);
+                })
+                .show();
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQ_EXPORT) {
+            if (result != RESULT_OK || data == null || data.getData() == null) return;
+            Uri uri = data.getData();
+            new Thread(() -> {
+                String note;
+                String json = PilotService.ensureBridge(this).exportPairingJsonForUi();
+                if (json == null) {
+                    note = s("내보낼 페어링이 없습니다. 방금 만든 빈 파일은 지워 주세요.",
+                            "No pairing to export. Delete the empty file just created.");
+                } else {
+                    // "wt": truncate, so overwriting a longer old export can
+                    // never leave a credential tail behind the new JSON.
+                    try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) throw new Exception("no stream");
+                        out.write(json.getBytes(StandardCharsets.UTF_8));
+                        out.write('\n');
+                        note = s("저장했습니다. 자격증명 파일이니 안전하게 보관하고, 가져온 뒤 사본을 지우세요.",
+                                "Saved. It is a credential file: keep it safe and delete copies after importing.");
+                    } catch (Exception e) {
+                        note = s("파일을 쓰지 못했습니다.", "Could not write that file.");
+                    }
+                }
+                String done = note;
+                main.post(() -> { if (exportNote != null) exportNote.setText(done); });
+            }, "musedive-export").start();
+            return;
+        }
         if (request == REQ_QR) {
             if (result != RESULT_OK || data == null) return;   // backed out; nothing to say
             String text = data.getStringExtra(QrScanActivity.EXTRA_QR_TEXT);

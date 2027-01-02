@@ -1,8 +1,10 @@
 package io.github.papilion.musedive.app;
 
+import android.content.ComponentCallbacks;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Handler;
@@ -24,9 +26,13 @@ import android.view.WindowManager;
  * <ul>
  *   <li>56 dp, no text, no panel. Tap and long press are the whole interface;
  *       everything else lives in the app and the persistent notification.
- *   <li>Dragged anywhere, and on release it snaps to the nearer side edge, so
- *       it does not end up parked over the middle of a screen. The place is
- *       remembered across runs.
+ *   <li>Dragged anywhere, and it stays where it was put. It used to snap to
+ *       the nearer side edge on release; in real use that fought the user,
+ *       who had just chosen a place - often the one corner of a particular
+ *       app with nothing under it - and watched it jump away. The only limit
+ *       left is the screen itself: the whole bubble stays on it, on release,
+ *       on the next show, and when the screen changes under it (rotation, a
+ *       fold, another display). The place is remembered across runs.
  *   <li>{@link #setTouchThrough(boolean)} makes it display-only and dims it,
  *       for while Muse is operating the phone: the avatar still shows the
  *       state, but no tap - the user's or an injected one - can land on it,
@@ -85,6 +91,17 @@ public final class OverlayBubble {
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
         avatar.setOnTouchListener(new Drag());
+        // Rotation and friends, while showing. Never unregistered: there is
+        // one bubble, it belongs to PilotService, and it lives as long as the
+        // process does.
+        this.ctx.registerComponentCallbacks(new ComponentCallbacks() {
+            @Override public void onConfigurationChanged(Configuration c) {
+                // Posted, not run here: the window metrics are the new
+                // screen's by the time the main thread gets to it.
+                main.post(OverlayBubble.this::reclamp);
+            }
+            @Override public void onLowMemory() { }
+        });
     }
 
     public static boolean canDraw(Context c) {
@@ -176,10 +193,29 @@ public final class OverlayBubble {
             x = s[0] - size - margin;
             y = s[1] / 3;
         }
-        // The screen may have changed since (rotation, fold, another display):
-        // re-snap and clamp instead of trusting the saved numbers.
-        params.x = snapX(x, size, s[0], margin);
-        params.y = clamp(y, size, s[1], margin);
+        // The screen may have changed since (rotation, fold, another display),
+        // so the saved place is clamped onto this one rather than trusted -
+        // and only clamped: a place that still fits is kept to the pixel. The
+        // clamp is not saved back, so rotating away and back finds the bubble
+        // where it was left, not where the other screen squeezed it.
+        params.x = clamp(x, size, s[0], 0);
+        params.y = clamp(y, params.height, s[1], 0);
+    }
+
+    /** The screen changed under a showing bubble: back on it, place otherwise kept. */
+    private void reclamp() {
+        if (!showing) return;
+        int[] s = screen();
+        int x = clamp(params.x, params.width, s[0], 0);
+        int y = clamp(params.y, params.height, s[1], 0);
+        if (x == params.x && y == params.y) return;
+        params.x = x;
+        params.y = y;
+        try {
+            windows.updateViewLayout(avatar, params);
+        } catch (RuntimeException ignored) {
+            // Window went away; the next show() clamps from the saved place.
+        }
     }
 
     private void save() {
@@ -187,13 +223,13 @@ public final class OverlayBubble {
                 .putInt("x", params.x).putInt("y", params.y).apply();
     }
 
-    /** Nearer side edge, inside the margin. Pure, so it is unit-tested. */
-    static int snapX(int x, int size, int screenWidth, int margin) {
-        int right = Math.max(margin, screenWidth - size - margin);
-        return (x + size / 2 <= screenWidth / 2) ? Math.min(margin, right) : right;
-    }
-
-    /** Keep the whole bubble on screen, inside the margin where there is room. */
+    /**
+     * Keep the whole bubble on screen, inside the margin where there is room,
+     * and otherwise leave the number alone. Pure, so it is unit-tested. Every
+     * caller passes margin 0 now that the bubble stays where it is put - the
+     * edge itself is a place a user may choose - but the parameter stays for
+     * the arithmetic the tests pin.
+     */
     static int clamp(int value, int size, int screen, int margin) {
         int high = screen - size - margin;
         if (high < margin) return Math.max(0, (screen - size) / 2);   // tiny screen
@@ -217,6 +253,19 @@ public final class OverlayBubble {
             avatar.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
             actions.onLongPress();
         };
+
+        /** Where it was dropped, whole bubble on screen, remembered. No snap. */
+        private void finishDrag() {
+            int[] s = screen();
+            params.x = clamp(params.x, params.width, s[0], 0);
+            params.y = clamp(params.y, params.height, s[1], 0);
+            try {
+                windows.updateViewLayout(avatar, params);
+            } catch (RuntimeException ignored) {
+                // Torn down mid-drag; the saved place still stands.
+            }
+            save();
+        }
 
         @Override public boolean onTouch(android.view.View v, MotionEvent e) {
             switch (e.getActionMasked()) {
@@ -252,16 +301,7 @@ public final class OverlayBubble {
                     main.removeCallbacks(longPress);
                     if (longFired) return true;
                     if (dragging) {
-                        int[] s = screen();
-                        int margin = Ui.dp(ctx, MARGIN_DP);
-                        params.x = snapX(params.x, params.width, s[0], margin);
-                        params.y = clamp(params.y, params.height, s[1], margin);
-                        try {
-                            windows.updateViewLayout(avatar, params);
-                        } catch (RuntimeException ignored) {
-                            // As above.
-                        }
-                        save();
+                        finishDrag();
                     } else {
                         v.performClick();
                         actions.onTap();
@@ -269,6 +309,9 @@ public final class OverlayBubble {
                     return true;
                 case MotionEvent.ACTION_CANCEL:
                     main.removeCallbacks(longPress);
+                    // The system took the gesture away mid-drag; the bubble is
+                    // visibly where the drag left it, so that is the place kept.
+                    if (dragging && !longFired) finishDrag();
                     return true;
                 default:
                     return false;

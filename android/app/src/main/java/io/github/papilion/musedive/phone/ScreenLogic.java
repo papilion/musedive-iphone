@@ -280,6 +280,100 @@ public final class ScreenLogic {
         return x >= 0.02 && x <= 0.98 && y >= CONTENT_TOP && y <= 0.955;
     }
 
+    // ------------------------------------------------------- loading / compact
+
+    /**
+     * Strong loading phrases only, compared with spaces and punctuation removed
+     * ("잠시만 기다려 주세요." and "잠시만기다려주세요" are one phrase). A generic
+     * status word such as "처리 중" on a list row is deliberately NOT here: it
+     * would make every settle on that screen run to its cap. The verb endings
+     * ("처리 중입니다") are what a loading overlay actually says.
+     */
+    private static final String[] LOADING_PHRASES = {
+            "잠시만기다려", "기다려주세요", "로딩중", "불러오는중입니다", "처리중입니다",
+            "연결중입니다", "pleasewait", "justamoment", "onemoment", "nowloading",
+            "読み込み中", "しばらくお待ち",
+    };
+
+    private static String squashed(String text) {
+        String folded = fold(text);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < folded.length(); i++) {
+            char c = folded.charAt(i);
+            if (c != ' ' && c != '.' && c != '…' && c != '!' && c != '·') out.append(c);
+        }
+        return out.toString();
+    }
+
+    /** Whether one item's text is a loading overlay saying so, in Korean, English or Japanese. */
+    public static boolean isLoadingText(String text) {
+        String squashed = squashed(text);
+        if (squashed.isEmpty() || squashed.length() > 40) return false;
+        if (squashed.equals("loading")) return true;
+        for (String phrase : LOADING_PHRASES) if (squashed.contains(phrase)) return true;
+        return false;
+    }
+
+    /** Whether the screen is telling the user to wait. */
+    public static boolean showsLoading(Snapshot screen) {
+        if (screen == null) return false;
+        for (Item item : screen.items) if (isLoadingText(item.text)) return true;
+        return false;
+    }
+
+    /**
+     * What a command hands back, as opposed to what the phone reasons over. The
+     * snapshot already drops off-screen and zero-size nodes and merges a row with
+     * the text inside it; this also merges the WebView habit of repeating one
+     * label on a container and its child, whose centres can sit far apart, and
+     * re-checks the bounds so a caller-built snapshot is held to the same rule.
+     * Internal matching (SEE, TAP) keeps the full snapshot: only the reply,
+     * which a model pays for on every step, is compacted. Field shapes do not
+     * change, and nothing is truncated by count - a missing target costs a
+     * whole extra round trip, which is the thing being saved.
+     */
+    public static List<Item> compactItems(Snapshot screen) {
+        List<Item> kept = new ArrayList<>();
+        if (screen == null) return kept;
+        for (Item item : screen.items) {
+            if (item.w <= 0 || item.h <= 0) continue;
+            if (screen.width > 0 && screen.height > 0
+                    && (item.right() <= 0 || item.bottom() <= 0
+                            || item.left() >= screen.width || item.top() >= screen.height)) {
+                continue;
+            }
+            if (item.text.trim().isEmpty() && !item.editable) continue;
+            int at = -1;
+            for (int i = 0; i < kept.size(); i++) {
+                if (isSameSighting(kept.get(i), item, screen.width, screen.height)
+                        || isContainerRepeat(kept.get(i), item)) { at = i; break; }
+            }
+            if (at < 0) {
+                kept.add(item);
+            } else if (betterSighting(item, kept.get(at))) {
+                kept.set(at, item);
+            }
+        }
+        return kept;
+    }
+
+    /** One label, where either box holds the other's centre: a container and its child. */
+    private static boolean isContainerRepeat(Item a, Item b) {
+        if (a.text.isEmpty() || !fold(a.text).equals(fold(b.text))) return false;
+        return holds(a, b.x, b.y) || holds(b, a.x, a.y);
+    }
+
+    private static boolean holds(Item box, int x, int y) {
+        return x >= box.left() && x <= box.right() && y >= box.top() && y <= box.bottom();
+    }
+
+    /** The more useful sighting; between equals the smaller box, whose centre is the label's. */
+    private static boolean betterSighting(Item candidate, Item kept) {
+        int a = usefulness(candidate), b = usefulness(kept);
+        if (a != b) return a > b;
+        return (long) candidate.w * candidate.h < (long) kept.w * kept.h;
+    }
+
     // ------------------------------------------------------------------ change
 
     private static Set<String> keys(Snapshot screen, double topFraction, double bottomFraction) {

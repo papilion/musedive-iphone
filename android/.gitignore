@@ -6,3 +6,9 @@ debug.keystore
 *.apk
 # Fetched by build-local.sh, SHA256-checked. Never commit a jar.
 .deps/
+# Release signing lives outside the repo. Never commit a keystore or password.
+*.keystore
+*.jks
+*.p12
+signing/
+keystore-password*

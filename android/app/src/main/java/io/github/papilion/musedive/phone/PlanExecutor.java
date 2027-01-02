@@ -43,6 +43,8 @@ public final class PlanExecutor {
     public static final int MAX_SCROLLS_UP = 4;
     public static final int MAX_SCROLLS_DOWN = 4;
     public static final int SCROLLS_BELOW_FOLD = 1;
+    /** SCROLL UNTIL's bound: ten screenfuls on the phone, then the step says so. */
+    public static final int MAX_SCROLL_UNTIL = 10;
 
     /**
      * Apps in which a missing label is looked for on the screens behind the current one.
@@ -186,11 +188,7 @@ public final class PlanExecutor {
         // HOME its way out of a blocked app but never tap, type or even SEE inside
         // one, including one an earlier step wandered into. OPEN is judged by its
         // target package where the name is resolved; HOME and WAIT are escapes.
-        if (step.verb != PilotPlan.Verb.OPEN) {
-            String refused = AppPolicyStore.refusalCode(
-                    context, step.verb.name(), service().foregroundPackage());
-            if (refused != null) throw new Stop(refused);
-        }
+        if (step.verb != PilotPlan.Verb.OPEN) checkPolicy(step.verb);
         switch (step.verb) {
             case HOME:
                 baseline = goHome();
@@ -216,10 +214,16 @@ public final class PlanExecutor {
                 unchecked = true;
                 break;
             case SCROLL:
-                if (scroll(step.direction == PilotPlan.Direction.DOWN) <= ScreenLogic.STROKE_MOVED) {
-                    throw new Stop("noEffect");
+                if (step.labels.isEmpty()) {
+                    if (scroll(step.direction == PilotPlan.Direction.DOWN) <= ScreenLogic.STROKE_MOVED) {
+                        throw new Stop("noEffect");
+                    }
+                    unchecked = true;
+                } else {
+                    // Finding the label is the check, as SEE's is.
+                    scrollUntil(step.direction == PilotPlan.Direction.DOWN, step.labels);
+                    unchecked = false;
                 }
-                unchecked = true;
                 break;
             case WAIT:
                 long wanted = Math.round(step.seconds * 1000);
@@ -239,6 +243,13 @@ public final class PlanExecutor {
             default:
                 throw new Stop("inputFailed");
         }
+    }
+
+    /** The app operation policy on what is in front now, for one verb. */
+    private void checkPolicy(PilotPlan.Verb verb) throws Stop {
+        String refused = AppPolicyStore.refusalCode(
+                context, verb.name(), service().foregroundPackage());
+        if (refused != null) throw new Stop(refused);
     }
 
     private interface Action { String run() throws Stop; }
@@ -352,14 +363,56 @@ public final class PlanExecutor {
 
     private double scroll(boolean down) throws Stop {
         ScreenLogic.Snapshot before = look();
+        return ScreenLogic.changedShare(before, scrollFrom(down, before));
+    }
+
+    /** One scroll from a screen already read, so a loop does not re-settle it. */
+    private ScreenLogic.Snapshot scrollFrom(boolean down, ScreenLogic.Snapshot before) throws Stop {
         check();
         if (!service().scroll(down)) throw new Stop(AppState.isArmed() ? "inputFailed" : "cancelled");
         // A list keeps gliding after the finger lifts; the settle wait covers it.
         ScreenLogic.Snapshot after = afterAction(before);
-        double changed = ScreenLogic.changedShare(before, after);
         baseline = before;
         deed = ScreenLogic.Deed.stroke();
-        return changed;
+        return after;
+    }
+
+    /**
+     * SCROLL UNTIL. The whole search runs on the phone: read, scroll, read,
+     * up to {@link #MAX_SCROLL_UNTIL} scrolls, stopping early when a scroll
+     * stops moving the page (its end) - one plan step instead of a
+     * scroll-and-look model round trip per screenful. Visibility is the looser
+     * direct-command match (the label inside a longer WebView line counts),
+     * because nothing is clicked on it; a following TAP still has to spell its
+     * label out exactly. The app policy is re-checked before every scroll, not
+     * only at the step's start, so a page that wanders into a blocked app
+     * stops the run instead of being read.
+     */
+    private void scrollUntil(boolean down, List<String> labels) throws Stop {
+        ScreenLogic.Snapshot screen = look();
+        if (showsAny(screen, labels)) return;
+        for (int i = 0; i < MAX_SCROLL_UNTIL; i++) {
+            checkPolicy(PilotPlan.Verb.SCROLL);
+            ScreenLogic.Snapshot after = scrollFrom(down, screen);
+            checkPolicy(PilotPlan.Verb.SCROLL);   // and on wherever it landed
+            if (showsAny(after, labels)) return;
+            if (ScreenLogic.changedShare(screen, after) <= ScreenLogic.STROKE_MOVED) break;
+            screen = after;
+        }
+        throw new Stop("labelNotFound");
+    }
+
+    private static boolean showsAny(ScreenLogic.Snapshot screen, List<String> labels) {
+        for (String label : labels) {
+            for (ScreenLogic.Item hit : ScreenLogic.labelMatches(screen, label)) {
+                if (screen.width <= 0 || screen.height <= 0
+                        || (hit.x >= 0 && hit.x <= screen.width
+                                && hit.y >= 0 && hit.y <= screen.height)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private ScreenLogic.Snapshot goHome() throws Stop {
@@ -424,7 +477,8 @@ public final class PlanExecutor {
     }
 
     private ScreenLogic.Snapshot afterAction(ScreenLogic.Snapshot before) throws Stop {
-        if (!Waits.sleep(200)) throw new Stop("cancelled");
+        // Just enough for the action to land; settle's first-change grace does the rest.
+        if (!Waits.sleep(60)) throw new Stop("cancelled");
         ScreenLogic.Snapshot screen = service().settle(before, 3500, false).screen;
         check();
         if (screen == null) throw new Stop("captureLost");
@@ -443,13 +497,13 @@ public final class PlanExecutor {
             check();
             ScreenLogic.Snapshot screen = service().snapshot();
             if (screen != null && test.shows(screen)) {
-                if (!Waits.sleep(250)) throw new Stop("cancelled");
+                if (!Waits.sleep(120)) throw new Stop("cancelled");
                 ScreenLogic.Snapshot again = service().snapshot();
                 if (again != null && test.shows(again)) return again;
                 if (again == null) return screen;
             }
             if (System.currentTimeMillis() >= until) return null;
-            if (!Waits.sleep(200)) throw new Stop("cancelled");
+            if (!Waits.sleep(100)) throw new Stop("cancelled");
         }
     }
 }

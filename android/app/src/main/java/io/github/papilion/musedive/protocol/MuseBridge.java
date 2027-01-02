@@ -76,6 +76,23 @@ public final class MuseBridge {
         record = r; setStatus("페어링됨 (연결 안 됨)");
         return null;
     }
+    /**
+     * Current pairing as import-shaped JSON, for the app UI's confirmed
+     * file export only. No gadget command reaches this (Commands has no
+     * pairing command, and remote commands cannot operate this app's own
+     * package). Reads the sealed store rather than the live record, so the
+     * file is one consistent snapshot even if a token refresh is landing
+     * in memory at the same moment; a refresh that lands after the export
+     * can still stale the file, which the UI warning states.
+     * @return null when unpaired or the stored record is incomplete.
+     */
+    public String exportPairingJsonForUi() {
+        if (record == null) return null;
+        String saved = store.load();
+        if (saved == null) return null;
+        try { return PairingExport.json(PairingRecord.fromJson(saved)); }
+        catch (Exception e) { return null; }
+    }
     public void forget() {
         disconnect(); store.clear(); record = null; setStatus("페어링되지 않음");
     }

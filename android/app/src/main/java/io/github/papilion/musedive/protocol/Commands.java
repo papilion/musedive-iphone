@@ -22,11 +22,11 @@ public final class Commands {
     private static Map<String, Object> none() { return new LinkedHashMap<>(); }
 
     public static Map<String, Object> registered() {
-        String result = " Waits for the screen to settle. Returns accessibility texts, settled and, when known, screen_changed.";
+        String result = " Waits for the screen to settle (a loading overlay such as 잠시만 기다려주세요 is waited out, within a bound). Returns compact accessibility texts (duplicates, off-screen and zero-size items removed; same fields), settled and, when known, screen_changed. Trust the returned texts instead of reading the screen again.";
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("camera.capture", cmd("Get a JPEG of the screen for icons or images, without texts.", none(),
                 Json.obj("quality", p("number", "JPEG quality 0.3-0.85 (default 0.65).")), 30000));
-        m.put("phone.screen", cmd("Read display dimensions (physical pixels) and accessibility texts: x, y is each text's centre to tap, w, h its size. Use include_image=false, upload=false for text. Only request a JPEG for icons or images. If the JPEG is downscaled, the payload gives the scale; coordinates always stay in display pixels.", none(),
+        m.put("phone.screen", cmd("Read display dimensions (physical pixels) and compact accessibility texts (duplicates, off-screen and zero-size items removed): x, y is each text's centre to tap, w, h its size. Use include_image=false, upload=false for text. Only request a JPEG for icons or images. If the JPEG is downscaled, the payload gives the scale; coordinates always stay in display pixels.", none(),
                 Json.obj("include_image", p("boolean", "Include jpeg base64 (data_base64) in payload (default true)."),
                         "upload", p("boolean", "Also upload JPEG to gadget-data/android-screen.jpg (default true).")), 30000));
         m.put("phone.tap", cmd("Tap a display-pixel point (x, y) or an exact or partial visible-text label." + result, none(),
@@ -60,7 +60,7 @@ public final class Commands {
                 Json.obj("name", p("string", "App name as shown on this Android phone, in the phone's language.")), none(), 45000));
         m.put("phone.home", cmd("Return to the Home Screen." + result, none(), none(), 30000));
         m.put("phone.back", cmd("Press the Android Back action." + result, none(), none(), 20000));
-        m.put("phone.run", cmd("Start with ADVPILOT 1, then up to 16 steps, then END. Separate by newlines or semicolons. HOME, OPEN name, TAP exact text label only, SEE label, BACK, SCROLL UP or DOWN, WAIT 0.2-5, TYPE text (printable Unicode, up to 200 characters), ENTER. Use | for alternate names or labels. Verify the last action with SEE. Returns final texts and settled.",
+        m.put("phone.run", cmd("Start with ADVPILOT 1, then up to 16 steps, then END. Separate by newlines or semicolons. HOME, OPEN name, TAP exact text label only, SEE label, BACK, SCROLL UP or DOWN, SCROLL UNTIL label (Android extension: scrolls on the phone, up to 10 screenfuls, until the label - or a line containing it - is visible; SCROLL UP UNTIL goes the other way; prefer this over repeated phone.swipe + phone.screen), WAIT 0.2-5, TYPE text (printable Unicode, up to 200 characters), ENTER. Use | for alternate names or labels. Verify the last action with SEE (a found SCROLL UNTIL also counts). Prefer one plan over many single commands whenever the steps are known in advance: each command costs a model round trip, a plan runs them all on the phone. Returns final texts and settled.",
                 Json.obj("plan", p("string", "ADVPILOT 1 plan text.")), none(), 120000));
         m.put("device.health", cmd("Report Android MuseDive status: armed, accessibility service, Muse connection, and display dimensions.", none(), none(), 15000));
         m.put("device.guide", cmd("Return the Markdown guide explaining how to see and operate any app on this Android phone.", none(), none(), 15000));
@@ -96,6 +96,14 @@ public final class Commands {
         + "   - For icons without text, look at the screenshot from `phone.screen` / `camera.capture` and call `phone.tap` with display-pixel coordinates. If the image was downscaled, divide by the payload's scale first.\n"
         + "4. **Type any language or emoji:** Use `phone.type` with x,y or label to tap first, and enter=true to press Enter in the same call. Text is set through accessibility, not keystrokes. If `committed` is not true, inspect the field before retrying; never type the same text twice blindly.\n"
         + "5. **Verify the result:** The last action's texts usually suffice. Request an image only when you need to see icons or images.\n\n"
+        + "## Fast use (read this first)\n"
+        + "- **One `phone.run` plan beats many commands.** Every single command costs a full model round trip plus a settle; a plan runs its steps on the phone and returns once. When the next steps are known (open an app, tap a label, scroll to a row, check a result), send them as one ADVPILOT 1 plan.\n"
+        + "- **Do not scroll-and-look.** `SCROLL UNTIL <label>` inside a plan scrolls on the phone (up to 10 screenfuls, stopping at the page end) until the label, or a line containing it, is visible; `SCROLL UP UNTIL <label>` goes the other way. A plan TAP also searches below and above the fold by itself, so TAP the exact label directly instead of scrolling to it first.\n"
+        + "- **Trust returned texts.** Actions already wait for the screen to settle - a loading overlay (잠시만 기다려주세요, Please wait, ...) is waited out within a bound - and return the new texts. Do not call `phone.screen` again just to confirm; read again only when `settled` is false or the texts do not answer the question.\n"
+        + "- **Text first, image rarely.** Use `phone.screen` with `include_image=false, upload=false`. Request a JPEG only for icons, images, or a screen with no accessibility text. Texts are compact (duplicates and off-screen items removed) but never truncated by count.\n"
+        + "- **Tap by label or by the returned centre.** A label tap and an x,y tap from the latest texts are equally fast; coordinates are the way for icons and for a row whose label repeats (or use label plus index). Omit `wait_s`: a fixed delay is slower than settling and guesses wrong both ways.\n"
+        + "- **Batch typing.** `phone.type` with a label or x,y plus `enter=true` is tap + type + Enter in one call.\n"
+        + "- If a plan stops (`labelNotFound`, `notSeen`, `noEffect`), its returned texts show where it stopped; adjust the label or the step instead of re-running the same plan or falling back to one swipe at a time.\n\n"
         + "## Notes\n"
         + "- Coordinates are physical display pixels with origin `(0, 0)` at top-left; `phone.screen` and `device.health` give width and height.\n"
         + "- Commands run only while the user has armed MuseDive on the phone; `device.health` and this guide always answer. If a command is refused as not armed, stop and tell the user - do not retry in a loop.\n"

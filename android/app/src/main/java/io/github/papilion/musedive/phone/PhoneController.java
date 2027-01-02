@@ -201,11 +201,14 @@ public final class PhoneController implements CommandHandler {
     /**
      * x, y is each item's centre to tap, w, h its size, in display pixels. Flags are only
      * present when they say something, so a plain label stays the five fields it always was.
+     * The rows are {@link ScreenLogic#compactItems}: duplicates (a row and its text, a
+     * WebView container and its child), off-screen and zero-size items never reach the
+     * model, which pays for this list on every step. Same fields as before, fewer rows.
      */
     static List<Object> formatTexts(ScreenLogic.Snapshot screen) {
         List<Object> out = new ArrayList<>();
         if (screen == null) return out;
-        for (ScreenLogic.Item item : screen.items) {
+        for (ScreenLogic.Item item : ScreenLogic.compactItems(screen)) {
             Map<String, Object> row = Json.obj("text", item.text, "x", item.x, "y", item.y,
                     "w", item.w, "h", item.h);
             if (item.clickable) row.put("clickable", true);
@@ -332,7 +335,7 @@ public final class PhoneController implements CommandHandler {
             Map<String, Object> focus = tap(service, target, true);
             if (!Boolean.TRUE.equals(focus.get("ok"))) return focus;
             tapped = Json.asObj(focus.get("payload"));
-            Waits.sleep(250);   // the keyboard and the focus arrive after the tap
+            Waits.sleep(100);   // the tap already settled; the keyboard may still be rising
         }
 
         boolean clear = Json.bool(p, "clear", false);
@@ -475,7 +478,7 @@ public final class PhoneController implements CommandHandler {
         long until = System.currentTimeMillis() + PlanExecutor.LAUNCH_TIMEOUT_MS;
         while (System.currentTimeMillis() < until
                 && !opened.packageName.equals(service.foregroundPackage())) {
-            if (!Waits.sleep(200)) break;
+            if (!Waits.sleep(100)) break;
         }
         boolean arrived = opened.packageName.equals(service.foregroundPackage());
         Map<String, Object> fields = Json.obj("opened", opened.label, "package", opened.packageName);
