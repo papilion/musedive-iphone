@@ -44,9 +44,40 @@ jobs:
         working-directory: android
         run: gradle --no-daemon testDebugUnitTest
 
+      - name: Decode fixed signing keystore (MD-2026-001)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/musedive.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/musedive.keystore" >> "$GITHUB_ENV"
+            echo "fixed signing keystore decoded"
+          elif [ "${{ startsWith(github.ref, 'refs/tags/android-v') || inputs.release_tag != '' }}" = "true" ]; then
+            echo "release build requires ANDROID_KEYSTORE_BASE64 secret" >&2; exit 1
+          else
+            echo "no signing secret; debug-signed PR build, must not be released"
+          fi
+
       - name: Build APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle --no-daemon assembleRelease
+
+      - name: Signing fingerprint
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::warning::no signing secret; fingerprint gate skipped for PR build, must not be released"
+            exit 0
+          fi
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          EXPECTED="9c2201a4d05f571c839aaed18ab36aa9ef08dd93eceffe61720be992461e49ff"; ACTUAL="$("$APKSIGNER" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | grep -i "SHA-256 digest" | head -1 | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"; echo "signing fingerprint: $ACTUAL"; if [ "$ACTUAL" != "$EXPECTED" ]; then echo "signing fingerprint mismatch: expected $EXPECTED" >&2; exit 1; fi
 
       - name: Name the APK and checksum it
         run: |
@@ -84,8 +115,8 @@ jobs:
           cat > notes.md <<'EOF'
           MuseDive for Android, sideload build.
 
-          - **Debug-signed.** There is no release keystore in this repository, so
-            the signature proves nothing about who built the APK. Check the
+          - **Fixed signing (MD-2026-001).** Signed with the fixed keystore from
+            GitHub Secrets so it updates the phone install in place. Check the
             SHA256 file next to it.
           - Android 11 (API 30) or newer. Enable the MuseDive accessibility
             service, pair Muse (JSON import or Bluetooth with a second phone),
