@@ -1,0 +1,129 @@
+# Windows pairing helper (tools/muse-pair-windows). Kept apart from the iOS
+# and Android workflows: pull requests only run when the tool or this file
+# changes. There is no tag trigger - a release is a manual run that names a
+# release_tag (windows-pair-v*), same shape as android.yml's dispatch path.
+#
+# windows-latest is required, not a preference: the console app targets
+# net8.0-windows10.0.19041.0 for the WinRT BLE projections, and the core
+# tests run here too so one job proves both halves compile together.
+name: windows-pair
+
+on:
+  pull_request:
+    paths:
+      - 'tools/muse-pair-windows/**'
+      - '.github/workflows/windows-pair.yml'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag to publish (e.g. windows-pair-v0.1.0). Empty = build only.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # Core tests are a plain console runner (no test-framework packages);
+      # a nonzero exit code fails the job.
+      - name: Core tests
+        run: dotnet run --project tools/muse-pair-windows/tests/MusePair.Core.Tests -c Release
+
+      # Self-contained single file so the user needs no .NET install.
+      # No trimming: WinRT projections do not need that risk here.
+      - name: Publish muse-pair.exe
+        run: >
+          dotnet publish tools/muse-pair-windows/src/MusePair/MusePair.csproj
+          -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -o publish
+
+      - name: Name the exe and checksum it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item publish/muse-pair.exe dist/muse-pair.exe
+          $hash = (Get-FileHash dist/muse-pair.exe -Algorithm SHA256).Hash.ToLower()
+          # sha256sum format, so the same check works everywhere.
+          "$hash  muse-pair.exe" | Out-File -Encoding ascii dist/muse-pair.exe.sha256
+          Get-Content dist/muse-pair.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-pair-windows
+          path: dist/
+
+  release:
+    # Manual runs that name a release_tag only. Android/iOS tags untouched.
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-pair-windows
+          path: dist
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          Muse pairing helper for Windows. This PC advertises as a BLE GATT
+          server; pick it in the Muse app on your phone (community devices
+          allowed), and it writes a pairing JSON after verifying the
+          credentials with the server. Import that JSON into MuseDive for
+          Android, then delete every copy - it contains live tokens.
+
+          - **Unsigned.** There is no code-signing certificate in this
+            repository, so SmartScreen will warn. Check the SHA256 file
+            next to the exe.
+          - Self-contained win-x64 single file; no .NET install needed.
+            Windows 10 1709+ (Windows 11 fine) with a Bluetooth adapter
+            that supports the BLE peripheral role.
+          - Windows does not let an app set the advertised BLE name, so the
+            advertisement carries the service UUID and this PC's friendly
+            name, not an MG- name. Whether the Muse app lists it anyway is
+            **not yet verified on hardware** - see
+            tools/muse-pair-windows/README.md for the fallbacks.
+          '@ | Out-File -Encoding utf8 notes.md
+          $tag = $env:RELEASE_TAG
+          if ($tag -notlike 'windows-pair-v*') {
+            Write-Error "release tag must start with windows-pair-v: $tag"
+            exit 1
+          }
+          # Idempotent: re-running replaces the assets instead of failing.
+          # When neither tag nor release exists, gh creates the tag at this
+          # commit as part of creating the release.
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag `
+              dist/muse-pair.exe dist/muse-pair.exe.sha256 `
+              --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $tag `
+              dist/muse-pair.exe dist/muse-pair.exe.sha256 `
+              --repo $env:GITHUB_REPOSITORY `
+              --target $env:GITHUB_SHA `
+              --title "Muse pairing helper (Windows) $tag" `
+              --notes-file notes.md
+          }
+          exit $LASTEXITCODE
