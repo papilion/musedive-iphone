@@ -16,14 +16,47 @@ using Windows.Devices.Radios;
 
 internal static class Program
 {
-    public const string Version = "0.1.0";
+    public const string Version = "0.1.2";
 
     private static async Task<int> Main(string[] args)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { /* 리다이렉트된 콘솔 */ }
+        bool help = args.Any(a => a is "--help" or "-h");
+        int code;
+        try
+        {
+            code = await RunAsync(args);
+        }
+        catch (Exception ex)
+        {
+            // 어댑터 조회 등 어디서 터져도 창이 그냥 닫히지 않게 이유를 찍는다.
+            Console.Error.WriteLine();
+            Console.Error.WriteLine(
+                $"실패했습니다: {ex.GetType().Name} (HRESULT 0x{ex.HResult:X8}) {ex.Message}");
+            code = 1;
+        }
+        // 더블클릭 실행 전제: 성공/실패/인자 오류 전부 이유를 읽을 시간을 준다.
+        if (!help) PauseBeforeExit();
+        return code;
+    }
+
+    private static void PauseBeforeExit()
+    {
+        try
+        {
+            if (Console.IsInputRedirected) return;
+            Console.WriteLine();
+            Console.Write("Enter를 누르면 닫힙니다.");
+            Console.ReadLine();
+        }
+        catch { /* 콘솔이 없으면 그냥 끝낸다 */ }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
+    {
 
         string outPath = Path.Combine(AppContext.BaseDirectory, "muse-pairing.json");
-        int timeoutMinutes = 10;
+        int timeoutMinutes = 30;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -32,7 +65,7 @@ internal static class Program
                     Console.WriteLine(
                         "사용법: muse-pair [--out <경로>] [--timeout-minutes <분>]\n" +
                         "  --out               페어링 JSON 경로 (기본: 실행 폴더의 muse-pairing.json)\n" +
-                        "  --timeout-minutes   폰을 기다리는 시간 (기본 10)\n" +
+                        "  --timeout-minutes   폰을 기다리는 시간 (기본 30)\n" +
                         "SDK 토큰은 실행 중에 가려진 입력으로만 받습니다. 인자로 주지 마세요.");
                     return 0;
                 case "--out" when i + 1 < args.Length:
@@ -55,6 +88,11 @@ internal static class Program
         Console.WriteLine("커뮤니티 기기를 허용하고 이 PC를 고르면, 받은 자격증명을 서버에서");
         Console.WriteLine("검증한 뒤 페어링 JSON 파일을 씁니다. 그 파일을 MuseDive Android");
         Console.WriteLine("앱의 페어링 열기 → 파일에서 가져오기로 넣으세요.");
+        Console.WriteLine();
+        Console.WriteLine("주의: MuseDive 앱의 \"블루투스 페어링 시작\"은 누르지 마세요.");
+        Console.WriteLine("그건 두 번째 폰으로 페어링할 때 쓰는 메뉴입니다. 이 헬퍼를 쓸 때는");
+        Console.WriteLine("exe 광고 → 폰 Muse 앱에서 이 PC 선택 → JSON → MuseDive 파일 가져오기");
+        Console.WriteLine("순서입니다.");
         Console.WriteLine();
         Console.WriteLine($"이 PC 이름: {Environment.MachineName}");
         Console.WriteLine("Windows는 앱이 블루투스 광고 이름을 바꿀 수 없어서, 광고에는");
@@ -118,8 +156,8 @@ internal static class Program
     /// <summary>가려진 입력. 붙여넣기도 키 입력으로 들어오므로 그대로 된다.</summary>
     private static string? ReadSdkToken()
     {
-        Console.WriteLine("Muse SDK 토큰(mgst_…)을 붙여넣고 Enter를 누르세요.");
-        Console.WriteLine("화면에 표시되지 않고, 파일·로그·명령행에도 남기지 않습니다.");
+        Console.WriteLine("[1/4] Muse SDK 토큰을 붙여넣고 Enter를 누르세요.");
+        Console.WriteLine("내용 대신 * 만 찍힙니다. 파일·로그·명령행에는 남기지 않습니다.");
         Console.Write("토큰: ");
         var sb = new StringBuilder();
         while (true)
@@ -136,20 +174,26 @@ internal static class Program
             if (key.Key == ConsoleKey.Enter) break;
             if (key.Key == ConsoleKey.Backspace)
             {
-                if (sb.Length > 0) sb.Length--;
+                if (sb.Length > 0) { sb.Length--; Console.Write("\b \b"); }
                 continue;
             }
-            if (!char.IsControl(key.KeyChar)) sb.Append(key.KeyChar);
+            if (!char.IsControl(key.KeyChar))
+            {
+                sb.Append(key.KeyChar);
+                Console.Write('*'); // 붙여넣기가 들어오는지 보이게
+            }
         }
         Console.WriteLine();
         string token = sb.ToString().Trim();
         sb.Clear();
-        if (!token.StartsWith("mgst_", StringComparison.Ordinal) || token.Length < 12)
+        if (token.Length < 12)
         {
-            Console.Error.WriteLine("mgst_ 로 시작하는 Muse SDK 토큰이 아닙니다. 다시 실행해 주세요.");
+            Console.Error.WriteLine($"토큰이 너무 짧습니다 ({token.Length}자). 전체를 복사했는지 확인하고 다시 실행해 주세요.");
             return null;
         }
-        Console.WriteLine($"토큰을 받았습니다 ({token.Length}자, 내용은 표시하지 않음).");
+        if (!token.StartsWith("mgst_", StringComparison.Ordinal))
+            Console.WriteLine("경고: mgst_ 로 시작하지 않습니다. 발급 형식이 다를 수 있어 그대로 진행합니다.");
+        Console.WriteLine($"[1/4] 토큰을 받았습니다 ({token.Length}자, 내용은 표시하지 않음).");
         Console.WriteLine();
         return token;
     }
@@ -157,6 +201,7 @@ internal static class Program
     /// <summary>어댑터·LE·주변기기 역할·라디오 상태를 광고 전에 확인한다.</summary>
     private static async Task<bool> CheckAdapterAsync()
     {
+        Console.WriteLine("[2/4] 블루투스 어댑터를 확인합니다…");
         BluetoothAdapter? adapter = await BluetoothAdapter.GetDefaultAsync();
         if (adapter == null)
         {
@@ -164,6 +209,7 @@ internal static class Program
             Console.Error.WriteLine("장치 관리자에서 블루투스가 켜져 있는지, 비행기 모드가 아닌지 확인하세요.");
             return false;
         }
+        Console.WriteLine("[2/4] 어댑터 찾음.");
         if (!adapter.IsLowEnergySupported)
         {
             Console.Error.WriteLine("이 어댑터는 블루투스 LE를 지원하지 않습니다 (IsLowEnergySupported = false).");
@@ -177,6 +223,7 @@ internal static class Program
             Console.Error.WriteLine("두 번째 폰으로 블루투스 페어링하는 길(ANDROID.md 길 3)을 쓰세요.");
             return false;
         }
+        Console.WriteLine("[2/4] LE·주변기기 역할 지원 확인.");
         Radio? radio = await adapter.GetRadioAsync();
         if (radio != null && radio.State != RadioState.On)
         {
@@ -184,7 +231,7 @@ internal static class Program
             Console.Error.WriteLine("설정 → Bluetooth 및 장치에서 블루투스를 켜고 다시 실행하세요.");
             return false;
         }
-        Console.WriteLine("블루투스 어댑터 확인: LE 지원, 주변기기 역할 지원, 켜짐.");
+        Console.WriteLine("[2/4] 블루투스 켜짐 확인. 광고를 준비합니다.");
         return true;
     }
 }

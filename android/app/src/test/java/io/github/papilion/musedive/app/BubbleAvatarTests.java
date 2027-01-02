@@ -24,18 +24,31 @@ public class BubbleAvatarTests {
 
     // ---------------------------------------------------------------- bubble
 
-    @Test public void releasedBubbleSnapsToTheNearerEdge() {
-        assertEquals(MARGIN, OverlayBubble.snapX(0, SIZE, 1080, MARGIN));
-        assertEquals(MARGIN, OverlayBubble.snapX(200, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN, OverlayBubble.snapX(700, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN, OverlayBubble.snapX(1080, SIZE, 1080, MARGIN));
+    @Test public void aReleasedBubbleStaysWhereItWasPut() {
+        // No snap any more: release, the next show and a screen change all run
+        // the same margin-0 clamp, and a place that fits comes back to the
+        // pixel - the middle of the screen, a corner, the very edge.
+        for (int x : new int[] { 0, 1, 200, 456, 540 - SIZE / 2, 700, 1080 - SIZE }) {
+            assertEquals(x, OverlayBubble.clamp(x, SIZE, 1080, 0));
+        }
+        for (int y : new int[] { 0, 333, 1200, 2400 - SIZE }) {
+            assertEquals(y, OverlayBubble.clamp(y, SIZE, 2400, 0));
+        }
+        // Only off the screen is corrected, and only back to its edge.
+        assertEquals(0, OverlayBubble.clamp(-1, SIZE, 1080, 0));
+        assertEquals(1080 - SIZE, OverlayBubble.clamp(1080 - SIZE + 1, SIZE, 1080, 0));
+        assertEquals(2400 - SIZE, OverlayBubble.clamp(9999, SIZE, 2400, 0));
     }
 
-    @Test public void snapDecidesByTheBubbleCentre() {
-        // Centre exactly on the middle goes left; one pixel more goes right.
-        assertEquals(MARGIN, OverlayBubble.snapX(540 - SIZE / 2, SIZE, 1080, MARGIN));
-        assertEquals(1080 - SIZE - MARGIN,
-                OverlayBubble.snapX(541 - SIZE / 2, SIZE, 1080, MARGIN));
+    @Test public void rotationClampsOntoTheNewScreenAndKeepsWhatFits() {
+        // Left low in portrait (1080 x 2400), the screen turns landscape
+        // (2400 x 1080): x still fits and is kept, y comes back on screen.
+        // The clamp is not saved, so turning back re-reads the portrait place.
+        assertEquals(700, OverlayBubble.clamp(700, SIZE, 2400, 0));
+        assertEquals(1080 - SIZE, OverlayBubble.clamp(2100, SIZE, 1080, 0));
+        // A smaller display altogether (a fold closing): both axes pulled in.
+        assertEquals(720 - SIZE, OverlayBubble.clamp(900, SIZE, 720, 0));
+        assertEquals(0, OverlayBubble.clamp(-40, SIZE, 720, 0));
     }
 
     @Test public void clampKeepsTheWholeBubbleOnScreen() {
@@ -52,7 +65,7 @@ public class BubbleAvatarTests {
         // centred or pinned, never negative and never off in the weeds.
         assertEquals(10, OverlayBubble.clamp(0, 100, 120, MARGIN));
         assertEquals(0, OverlayBubble.clamp(10, SIZE, 150, MARGIN));
-        assertEquals(MARGIN, OverlayBubble.snapX(0, SIZE, 150, MARGIN));
+        assertEquals(0, OverlayBubble.clamp(9999, SIZE, 150, 0));
     }
 
     @Test public void aTapCanWobbleWithoutBecomingADrag() {

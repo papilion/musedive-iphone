@@ -20,6 +20,14 @@ import java.util.Objects;
  * directly through the accessibility tree, so there is no reason to narrow
  * TYPE back; a plan written for the iPhone version still parses here.
  *
+ * <p>One Android-only extension, added without touching any upstream form:
+ * {@code SCROLL UNTIL <label>} (optionally {@code SCROLL UP|DOWN UNTIL ...},
+ * {@code |} alternatives as usual) scrolls on the phone until the label is
+ * visible, so finding a row in a long WebView page is one step instead of a
+ * scroll-and-look round trip per screenful. An upstream plan never contains
+ * it, and this parser still reads every upstream plan unchanged; the reverse
+ * is not claimed.
+ *
  * <p>Pure JVM: no Android types, so the parser is unit-testable off device.
  */
 public final class PilotPlan {
@@ -38,7 +46,7 @@ public final class PilotPlan {
     /** One step. Only the fields the verb uses are set. */
     public static final class Step {
         public final Verb verb;
-        /** OPEN names / TAP labels / SEE labels, as written; empty otherwise. */
+        /** OPEN names / TAP labels / SEE labels / a SCROLL UNTIL target; empty otherwise. */
         public final List<String> labels;
         public final Direction direction;   // SCROLL only
         public final double seconds;        // WAIT only
@@ -57,6 +65,13 @@ public final class PilotPlan {
         public static Step labelled(Verb verb, List<String> labels) { return new Step(verb, labels, null, 0, null); }
         public static Step labelled(Verb verb, String... labels) { return labelled(verb, Arrays.asList(labels)); }
         public static Step scroll(Direction d) { return new Step(Verb.SCROLL, null, d, 0, null); }
+        /** SCROLL UNTIL: labels non-empty is what tells it from a plain scroll. */
+        public static Step scrollUntil(Direction d, List<String> labels) {
+            return new Step(Verb.SCROLL, labels, d, 0, null);
+        }
+        public static Step scrollUntil(Direction d, String... labels) {
+            return scrollUntil(d, Arrays.asList(labels));
+        }
         public static Step waitSeconds(double s) { return new Step(Verb.WAIT, null, null, s, null); }
         public static Step type(String t) { return new Step(Verb.TYPE, null, null, 0, t); }
 
@@ -249,7 +264,7 @@ public final class PilotPlan {
                 // Upstream code allows a one-character TAP label ("+"), whatever the guide says.
                 return Step.labelled(verb, alternatives(line));
             case SCROLL:
-                return Step.scroll(direction(line));
+                return scrollStep(line);
             case WAIT:
                 return Step.waitSeconds(seconds(line));
             case TYPE:
@@ -260,12 +275,16 @@ public final class PilotPlan {
     }
 
     private static List<String> alternatives(Line line) throws ParseError {
-        if (line.argument.isEmpty()) throw line.error(Reason.missingArgument);
+        return alternatives(line, line.argument);
+    }
+
+    private static List<String> alternatives(Line line, String argument) throws ParseError {
+        if (argument.isEmpty()) throw line.error(Reason.missingArgument);
         List<String> labels = new ArrayList<>();
         int start = 0;
-        for (int i = 0; i <= line.argument.length(); i++) {
-            if (i == line.argument.length() || line.argument.charAt(i) == '|') {
-                labels.add(unquoted(trimmed(line.argument.substring(start, i))));
+        for (int i = 0; i <= argument.length(); i++) {
+            if (i == argument.length() || argument.charAt(i) == '|') {
+                labels.add(unquoted(trimmed(argument.substring(start, i))));
                 start = i + 1;
             }
         }
@@ -285,11 +304,35 @@ public final class PilotPlan {
         return label;
     }
 
-    private static Direction direction(Line line) throws ParseError {
-        String word = keyword(line.argument);
-        if (word.equals("down")) return Direction.DOWN;
-        if (word.equals("up")) return Direction.UP;
-        throw line.error(Reason.missingArgument);
+    /**
+     * {@code SCROLL UP|DOWN} as upstream, or the Android extension
+     * {@code SCROLL [UP|DOWN] UNTIL <label> [| <label>]} (down when no direction
+     * is said). UNTIL is matched as a whole ASCII word, so a plain scroll keeps
+     * its old errors and a label is never mistaken for the keyword.
+     */
+    private static Step scrollStep(Line line) throws ParseError {
+        String[] head = splitWord(line.argument);
+        Direction direction = Direction.DOWN;
+        String rest = line.argument;
+        if (head[0].equals("down") || head[0].equals("up")) {
+            direction = head[0].equals("up") ? Direction.UP : Direction.DOWN;
+            if (head[1].isEmpty()) return Step.scroll(direction);
+            rest = head[1];
+            head = splitWord(rest);
+        }
+        if (!head[0].equals("until")) throw line.error(Reason.missingArgument);
+        return Step.scrollUntil(direction, alternatives(line, head[1]));
+    }
+
+    /** The first word, keyword-folded, and what follows it, trimmed. */
+    private static String[] splitWord(String text) {
+        int gap = 0;
+        while (gap < text.length()) {
+            int cp = text.codePointAt(gap);
+            if (isWhitespace(cp)) break;
+            gap += Character.charCount(cp);
+        }
+        return new String[]{keyword(text.substring(0, gap)), trimmed(text.substring(gap))};
     }
 
     private static double seconds(Line line) throws ParseError {
@@ -389,7 +432,9 @@ public final class PilotPlan {
             case SEE:
                 return step.verb.name() + " " + String.join(" | ", step.labels);
             case SCROLL:
-                return "SCROLL " + step.direction.name();
+                return "SCROLL " + step.direction.name()
+                        + (step.labels.isEmpty() ? ""
+                                : " UNTIL " + String.join(" | ", step.labels));
             case WAIT:
                 return "WAIT " + decimal(step.seconds);
             case TYPE:

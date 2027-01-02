@@ -64,10 +64,23 @@ gradle testDebugUnitTest
 gradle assembleRelease
 ```
 
-Release is **debug-signed on purpose** — no keystore in the repo. Installable,
-not store-publishable, and the signature proves nothing about the builder.
-CI (`.github/workflows/android.yml`) builds and tests on `android/**` changes
-and publishes APK + SHA256 on `android-v*` tags.
+Signing comes from the environment, never the repo. With
+`MUSEDIVE_KEYSTORE` (a keystore kept **outside** the repo) and
+`MUSEDIVE_KEYSTORE_PASSWORD` set — optionally `MUSEDIVE_KEY_ALIAS`
+(default `musedive-release`) and `MUSEDIVE_KEY_PASSWORD` (default the
+store password) — the release build gets that fixed key, so the next
+version updates in place and keeps the pairing. With neither set it falls
+back to debug signing; half-configured signing fails the build rather than
+silently shipping the wrong signature. **The canonical release APK is the
+local fixed-key build.** CI (`.github/workflows/android.yml`) builds and
+tests on `android/**` changes; until the repository carries the signing
+secrets (`MUSEDIVE_KEYSTORE_BASE64`, `MUSEDIVE_KEYSTORE_PASSWORD`,
+`MUSEDIVE_KEY_ALIAS`, `MUSEDIVE_KEY_PASSWORD`) and the workflow passes them
+through, its APK is debug-signed and cannot update a fixed-key install, so
+do not publish it as the release. Never commit a keystore or a password;
+`.gitignore` covers the usual spellings, but that is a net, not permission.
+Moving from a debug-signed install (v0.1.2 and earlier) to the fixed key
+needs one delete-and-reinstall, pairing included; see ../ANDROID.md.
 
 ### Without Gradle
 
@@ -76,7 +89,10 @@ cd android
 ./build-local.sh            # or ./build-local.sh /path/to/out.apk
 ```
 
-`javac -> d8 -> aapt2 compile/link -> zipalign -> apksigner`, debug-signed.
+`javac -> d8 -> aapt2 compile/link -> zipalign -> apksigner`. Same signing
+rule as Gradle: `MUSEDIVE_KEYSTORE` + `MUSEDIVE_KEYSTORE_PASSWORD` for the
+fixed release key (passwords reach apksigner via the environment, never
+argv), debug fallback with neither set.
 Finds tools in `$MUSEDIVE_TOOLS`, then `$ANDROID_HOME` + `$JAVA_HOME`.
 Version code/name live in both `app/build.gradle` and `build-local.sh` — keep
 them in step, and the ZXing version too: the jar is not in the repo, so the
@@ -95,7 +111,12 @@ cached jar is an error that says so.
   strings, command names/timeouts, allowed server hosts and the voice
   end-of-turn thresholds match upstream. Change them only with upstream.
 - **No secrets in logs.** Tokens pass through memory and KeyStore-sealed
-  storage only.
+  storage only, with one deliberate exception: the user, in the app UI,
+  confirming a credential warning and picking a file, can export the
+  current pairing as the same JSON the import paths accept
+  (`protocol/PairingExport.java`). No gadget command can reach it, and
+  remote commands cannot operate MuseDive's own package, so there is no
+  remote path to the button. Keep it that way.
 - **Foreground-service types** are `dataSync|microphone`, claimed dynamically:
   Android refuses a microphone FGS without the runtime permission, so a service
   started before the grant is dataSync only and starting a call or a voice note

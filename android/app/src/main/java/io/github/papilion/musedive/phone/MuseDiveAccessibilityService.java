@@ -255,16 +255,33 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
         Settled(ScreenLogic.Snapshot screen, boolean settled) { this.screen = screen; this.settled = settled; }
     }
 
-    /** Upstream timings: a delayed response gets 0.6 s, 0.25 s of quiet ends an animation, 2.5 s bounds it. */
-    public static final long FIRST_CHANGE_MS = 600;
-    public static final long QUIET_MS = 300;
+    /**
+     * Timings, tuned down from the upstream ones (0.6 s first-change grace, 0.3 s
+     * of quiet, an 80 ms poll) after real-device use showed the wait, repeated on
+     * every step, costing more than the actions: the tree is read directly, with
+     * no OCR pass to hide, so 0.18 s of an unchanged tree is quiet enough. The
+     * first-change grace only shrinks a little - an app that has not answered yet
+     * looks exactly like one that will not move, and returning the old screen
+     * early costs a model round trip to notice. 2.5 s still bounds an ordinary
+     * settle; a screen that says it is loading gets up to 2 s more, once, and
+     * never more than that.
+     */
+    public static final long FIRST_CHANGE_MS = 500;
+    public static final long QUIET_MS = 180;
+    public static final long POLL_MS = 50;
     public static final long SETTLE_CAP_MS = 2500;
+    public static final long LOADING_EXTRA_MS = 2000;
 
     /**
      * Waits for the tree to stop changing. {@code before} is the screen an action was taken
      * on: until something differs from it, a quiet screen may only mean the app has not
      * answered yet, so the first-change grace applies. {@code alreadyWaited} is for a plan
-     * that has already seen its effect. Returns the latest screen either way.
+     * that has already seen its effect. A loading overlay ("잠시만 기다려주세요",
+     * "Please wait", ...) is quiet without being done, so it never settles early:
+     * the wait runs until the words go or the bound is reached, with one bounded
+     * extension ({@link #LOADING_EXTRA_MS}) on waits long enough to be a real
+     * settle. Returns the latest screen either way, {@code settled} false when
+     * the bound, not quiet, ended it.
      */
     public Settled settle(ScreenLogic.Snapshot before, long capMs, boolean alreadyWaited) {
         long start = System.currentTimeMillis();
@@ -272,14 +289,19 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
         ScreenLogic.Snapshot latest = snapshot();
         String print = latest == null ? null : latest.fingerprint();
         long quietSince = start;
+        long bound = start + capMs;
         while (true) {
             long now = System.currentTimeMillis();
+            boolean loading = ScreenLogic.showsLoading(latest);
+            if (loading && capMs >= 1000) bound = Math.max(bound, start + capMs + LOADING_EXTRA_MS);
             boolean changed = alreadyWaited || beforePrint == null
                     || (print != null && !print.equals(beforePrint));
             long ready = changed ? quietSince + QUIET_MS : start + FIRST_CHANGE_MS;
-            if (latest != null && now >= ready && ready < start + capMs) return new Settled(latest, true);
-            if (now >= start + capMs) return new Settled(latest, false);
-            if (!Waits.sleep(80)) return new Settled(latest, false);
+            if (!loading && latest != null && now >= ready && ready < bound) {
+                return new Settled(latest, true);
+            }
+            if (now >= bound) return new Settled(latest, false);
+            if (!Waits.sleep(POLL_MS)) return new Settled(latest, false);
             ScreenLogic.Snapshot next = snapshot();
             if (next == null) continue;
             String nextPrint = next.fingerprint();
@@ -337,8 +359,15 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
     private int clampY(double y) { return (int) Math.max(2, Math.min(displaySize()[1] - 2, Math.round(y))); }
 
     public TapResult tapPoint(double rawX, double rawY, boolean doubleTap, long longPressMs) {
+        if (!AppState.isArmed()) return TapResult.failed(Waits.STOPPED);
         int x = clampX(rawX);
         int y = clampY(rawY);
+        // Shown as the finger lands, not after: a long press is two seconds of
+        // nothing visible otherwise. One post to the main thread; the gesture
+        // below does not wait for it, and the ring takes no touches.
+        TouchIndicator.point(this, x, y,
+                longPressMs >= 100 ? Math.min(2000, longPressMs) : doubleTap ? 220 : 60,
+                doubleTap && longPressMs < 100);
         boolean ok;
         if (longPressMs >= 100) {
             ok = gesture(point(x, y), Math.min(2000, longPressMs));
@@ -368,6 +397,7 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo node = entry.node;
             for (int up = 0; node != null && up < 7; up++, node = node.getParent()) {
                 if (node.isLongClickable() && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                    TouchIndicator.point(this, x, y, Math.min(2000, longPressMs), false);
                     return new TapResult(true, x, y, "long_click", null);
                 }
             }
@@ -377,6 +407,11 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
         for (int up = 0; node != null && up < 7; up++, node = node.getParent()) {
             if (!node.isEnabled()) continue;
             if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                // After the fact, unlike a gesture: an accessibility click is
+                // instant, and only a click that took gets a ring. The point
+                // is the item's centre - the ancestor that took it may be the
+                // whole row, but the label is what was aimed at.
+                TouchIndicator.point(this, x, y, 0, false);
                 return new TapResult(true, x, y, "click", null);
             }
         }
@@ -428,10 +463,14 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
     // -------------------------------------------------------------- scrolling
 
     public boolean swipe(double fromX, double fromY, double toX, double toY, long durationMs) {
+        if (!AppState.isArmed()) return false;
+        int x1 = clampX(fromX), y1 = clampY(fromY), x2 = clampX(toX), y2 = clampY(toY);
+        long duration = Math.max(60, Math.min(1500, durationMs));
+        TouchIndicator.path(this, x1, y1, x2, y2, duration);
         Path path = new Path();
-        path.moveTo(clampX(fromX), clampY(fromY));
-        path.lineTo(clampX(toX), clampY(toY));
-        return gesture(path, Math.max(60, Math.min(1500, durationMs)));
+        path.moveTo(x1, y1);
+        path.lineTo(x2, y2);
+        return gesture(path, duration);
     }
 
     /**
@@ -442,6 +481,7 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
     public boolean scroll(boolean down) {
         if (!AppState.isArmed()) return false;
         AccessibilityNodeInfo best = null;
+        Rect bestBounds = null;
         long bestArea = 0;
         AccessibilityNodeInfo root = root();
         if (root != null) {
@@ -454,7 +494,7 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
                     Rect b = new Rect();
                     node.getBoundsInScreen(b);
                     long area = (long) b.width() * b.height();
-                    if (area > bestArea) { bestArea = area; best = node; }
+                    if (area > bestArea) { bestArea = area; best = node; bestBounds = b; }
                 }
                 for (int i = 0; i < node.getChildCount(); i++) {
                     AccessibilityNodeInfo child = node.getChild(i);
@@ -464,8 +504,18 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
         }
         int action = down ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                 : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-        if (best != null && best.performAction(action)) return true;
         int[] size = displaySize();
+        if (best != null && best.performAction(action)) {
+            // No finger took this scroll, but a plan's SCROLL and SCROLL UNTIL
+            // mostly come through here, and an unexplained moving page is the
+            // thing the indicator exists for. The drag fallback below shows
+            // its own real path through swipe().
+            int[] line = bestBounds == null ? null : TouchIndicator.scrollPath(
+                    bestBounds.left, bestBounds.top, bestBounds.right, bestBounds.bottom,
+                    down, size[0], size[1]);
+            if (line != null) TouchIndicator.path(this, line[0], line[1], line[2], line[3], 300);
+            return true;
+        }
         double x = size[0] * 0.5;
         return down ? swipe(x, size[1] * 0.68, x, size[1] * 0.32, 300)
                 : swipe(x, size[1] * 0.32, x, size[1] * 0.68, 300);
@@ -895,6 +945,8 @@ public class MuseDiveAccessibilityService extends AccessibilityService {
      * waited out once.
      */
     public Shot screenshot(int maxDimension, double quality) {
+        // The ring is for the person watching, never for the picture.
+        TouchIndicator.clearNow();
         int[] size = displaySize();
         for (int attempt = 0; attempt < 2; attempt++) {
             CountDownLatch done = new CountDownLatch(1);

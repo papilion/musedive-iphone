@@ -19,7 +19,14 @@
 # android-34/android.jar. With ANDROID_HOME: build-tools/34.0.0, platforms/android-34.
 #
 # Usage: ./build-local.sh [output.apk]     (default: ./musedive-android.apk)
-# The APK is debug-signed with a keystore generated next to this script.
+# Signing: with MUSEDIVE_KEYSTORE + MUSEDIVE_KEYSTORE_PASSWORD set (keystore
+# kept OUTSIDE the repo; optional MUSEDIVE_KEY_ALIAS, default
+# musedive-release, and MUSEDIVE_KEY_PASSWORD, default the store password)
+# the APK gets the fixed release signature, so it updates a previous
+# fixed-key install in place and keeps the pairing. Passwords reach
+# apksigner through the environment (env:), never argv. With neither set it
+# is debug-signed with a keystore generated next to this script, which
+# cannot update a fixed-key install. Half-configured signing is an error.
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT="${1:-$PWD/musedive-android.apk}"
@@ -121,19 +128,34 @@ sed 's|<manifest |<manifest package="io.github.papilion.musedive" |' \
 "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" \
   --manifest build/AndroidManifest.xml \
   --min-sdk-version 30 --target-sdk-version 34 \
-  --version-code 2 --version-name 0.1.1 \
+  --version-code 4 --version-name 0.1.3 \
   build/res/*.flat
 (cd build/dex && zip -q ../unsigned.apk classes.dex)
 
-echo "[5/6] zipalign + debug sign"
+echo "[5/6] zipalign + sign"
 "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
-if [ ! -f debug.keystore ]; then
-  "$JAVA_HOME/bin/keytool" -genkeypair -keystore debug.keystore -storepass android \
-    -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Android Debug,O=MuseDive,C=KR" >/dev/null 2>&1
+if [ -n "${MUSEDIVE_KEYSTORE:-}" ] || [ -n "${MUSEDIVE_KEYSTORE_PASSWORD:-}" ]; then
+  if [ -z "${MUSEDIVE_KEYSTORE:-}" ] || [ -z "${MUSEDIVE_KEYSTORE_PASSWORD:-}" ]; then
+    echo "Set both MUSEDIVE_KEYSTORE and MUSEDIVE_KEYSTORE_PASSWORD, or neither (debug fallback)." >&2
+    exit 1
+  fi
+  [ -f "$MUSEDIVE_KEYSTORE" ] || { echo "MUSEDIVE_KEYSTORE is not a file: $MUSEDIVE_KEYSTORE" >&2; exit 1; }
+  export MUSEDIVE_KEY_PASSWORD="${MUSEDIVE_KEY_PASSWORD:-$MUSEDIVE_KEYSTORE_PASSWORD}"
+  echo "  fixed release key (alias ${MUSEDIVE_KEY_ALIAS:-musedive-release})"
+  JAVA_OPTS="-Xmx512m" "$BT/apksigner" sign --ks "$MUSEDIVE_KEYSTORE" \
+    --ks-key-alias "${MUSEDIVE_KEY_ALIAS:-musedive-release}" \
+    --ks-pass env:MUSEDIVE_KEYSTORE_PASSWORD --key-pass env:MUSEDIVE_KEY_PASSWORD \
+    --out "$OUT" build/aligned.apk
+else
+  echo "  debug key (no MUSEDIVE_KEYSTORE): cannot update a fixed-key install"
+  if [ ! -f debug.keystore ]; then
+    "$JAVA_HOME/bin/keytool" -genkeypair -keystore debug.keystore -storepass android \
+      -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Android Debug,O=MuseDive,C=KR" >/dev/null 2>&1
+  fi
+  JAVA_OPTS="-Xmx512m" "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+    --key-pass pass:android --out "$OUT" build/aligned.apk
 fi
-JAVA_OPTS="-Xmx512m" "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT" build/aligned.apk
 
 echo "[6/6] verify"
 JAVA_OPTS="-Xmx512m" "$BT/apksigner" verify --verbose "$OUT" | sed -n '1,6p'

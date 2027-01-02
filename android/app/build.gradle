@@ -2,6 +2,26 @@ plugins {
     id 'com.android.application'
 }
 
+// Fixed release signing, from the environment only. The keystore and its
+// passwords never live in this repository: a release builder points
+// MUSEDIVE_KEYSTORE at a keystore kept outside the repo and supplies
+// MUSEDIVE_KEYSTORE_PASSWORD (and optionally MUSEDIVE_KEY_ALIAS, default
+// musedive-release, and MUSEDIVE_KEY_PASSWORD, default the store password).
+// With none of them set the build falls back to debug signing, which is
+// what a fresh clone and secret-less CI get - installable, but it cannot
+// update a fixed-key install. Half-configured signing fails the build
+// instead of silently shipping the wrong signature.
+def musediveKeystore = System.getenv('MUSEDIVE_KEYSTORE')
+def musediveKeystorePassword = System.getenv('MUSEDIVE_KEYSTORE_PASSWORD')
+def musediveKeyAlias = System.getenv('MUSEDIVE_KEY_ALIAS') ?: 'musedive-release'
+def musediveKeyPassword = System.getenv('MUSEDIVE_KEY_PASSWORD') ?: musediveKeystorePassword
+if ((musediveKeystore ? 1 : 0) + (musediveKeystorePassword ? 1 : 0) == 1) {
+    throw new GradleException('Set both MUSEDIVE_KEYSTORE and MUSEDIVE_KEYSTORE_PASSWORD, or neither (debug fallback).')
+}
+if (musediveKeystore && !file(musediveKeystore).isFile()) {
+    throw new GradleException("MUSEDIVE_KEYSTORE is not a file: ${musediveKeystore}")
+}
+
 android {
     namespace 'io.github.papilion.musedive'
     compileSdk 34
@@ -11,8 +31,8 @@ android {
         // 30: AccessibilityService.takeScreenshot. 34: typed foreground services.
         minSdk 30
         targetSdk 34
-        versionCode 2
-        versionName '0.1.1'
+        versionCode 4
+        versionName '0.1.3'
         // Korean default, English where the code carries it. This lives in
         // defaultConfig, not the android block: AGP 8.5 has no
         // resourceConfigurations on the android extension, and putting it
@@ -23,13 +43,26 @@ android {
         resConfigs 'ko', 'en'
     }
 
+    signingConfigs {
+        releaseFixed {
+            if (musediveKeystore) {
+                storeFile file(musediveKeystore)
+                storePassword musediveKeystorePassword
+                keyAlias musediveKeyAlias
+                keyPassword musediveKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Debug signing on purpose: this is a sideloaded community build and
-            // there is no release keystore in the repo. The APK is installable
-            // but not store-publishable, and its signature proves nothing about
-            // who built it - the SHA256 next to a release is the check.
-            signingConfig signingConfigs.debug
+            // Fixed release key when the environment supplies one (see the
+            // top of this file), so updates install over the previous
+            // version and keep the pairing; debug signing otherwise. There
+            // is still no keystore in the repo, and a debug-signed APK's
+            // signature proves nothing about who built it - the SHA256 next
+            // to a release is the check either way.
+            signingConfig musediveKeystore ? signingConfigs.releaseFixed : signingConfigs.debug
             minifyEnabled false
             shrinkResources false
         }
